@@ -10,7 +10,7 @@ use extenddb_storage::StreamCapture;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{parse_sk, pk_to_text, sk_column, sk_info};
 
-use super::index::{fetch_indexes_for_table, has_async_indexes, sync_indexes};
+use super::index::{async_index_context, fetch_indexes_for_table, has_async_indexes, sync_indexes};
 use super::query::check_condition;
 use super::tx_helpers::write_stream_record_in_tx;
 use super::{data_table_name, json_to_item};
@@ -205,7 +205,6 @@ impl PostgresEngine {
         if !indexes.is_empty() {
             sync_indexes(
                 &mut tx,
-                &key_info.table_id,
                 &key_info.key_schema,
                 &key_info.attribute_definitions,
                 &indexes,
@@ -228,12 +227,19 @@ impl PostgresEngine {
             .await?;
         }
         if has_async_indexes(&indexes, sys_delay) {
+            let gsi_ctx = async_index_context(
+                &key_info.key_schema,
+                &key_info.attribute_definitions,
+                &indexes,
+                sys_delay,
+            );
             enqueue_gsi_pending(
                 &mut tx,
                 &key_info.table_id,
                 pre_mutation_item.as_ref(),
                 Some(&item),
                 sys_delay,
+                &gsi_ctx,
             )
             .await?;
         }

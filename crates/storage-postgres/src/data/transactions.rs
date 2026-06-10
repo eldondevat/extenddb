@@ -13,7 +13,9 @@ use extenddb_core::validation;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::{TransactGetOp, TransactWriteOp};
 
-use super::index::{IndexMeta, fetch_indexes_for_table, has_async_indexes, sync_indexes};
+use super::index::{
+    IndexMeta, async_index_context, fetch_indexes_for_table, has_async_indexes, sync_indexes,
+};
 use super::tx_helpers::{
     check_idempotency_token_in_tx, delete_item_in_tx, fetch_item_for_update, fetch_item_in_tx,
     upsert_item_in_tx, write_stream_record_in_tx,
@@ -179,12 +181,19 @@ impl PostgresEngine {
             if old_item.is_none() && new_item.is_none() {
                 continue;
             }
+            let gsi_ctx = async_index_context(
+                &key_info.key_schema,
+                &key_info.attribute_definitions,
+                indexes,
+                sys_delay,
+            );
             enqueue_gsi_pending(
                 &mut tx,
                 &key_info.table_id,
                 old_item.as_ref(),
                 new_item.as_ref(),
                 sys_delay,
+                &gsi_ctx,
             )
             .await?;
             needs_notify = true;
@@ -309,7 +318,6 @@ async fn execute_transact_write_op(
             if !indexes.is_empty() {
                 sync_indexes(
                     tx,
-                    &key_info.table_id,
                     &key_info.key_schema,
                     &key_info.attribute_definitions,
                     indexes,
@@ -353,7 +361,6 @@ async fn execute_transact_write_op(
             if !indexes.is_empty() {
                 sync_indexes(
                     tx,
-                    &key_info.table_id,
                     &key_info.key_schema,
                     &key_info.attribute_definitions,
                     indexes,
@@ -411,7 +418,6 @@ async fn execute_transact_write_op(
             if !indexes.is_empty() {
                 sync_indexes(
                     tx,
-                    &key_info.table_id,
                     &key_info.key_schema,
                     &key_info.attribute_definitions,
                     indexes,

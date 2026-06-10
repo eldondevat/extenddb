@@ -15,10 +15,21 @@ use extenddb_storage::util::SortKeyValue;
 use extenddb_storage::util::{composite_pk_to_text, parse_sk, sk_column, sk_column_n};
 
 use super::{all_sort_key_info, index_table_name};
+use crate::gsi_queue::{GsiApplyContext, GsiIndexDef};
+
+/// Map a `sqlx` error to `StorageError`, preserving the SQLSTATE code in the
+/// message. The async GSI worker keys off the code (e.g. `42P01`,
+/// undefined_table) to tell a dropped-index race apart from a real failure;
+/// `sqlx`'s `Display` only carries the human text, so the code must be kept.
+fn db_error(e: sqlx::Error) -> StorageError {
+    match e.as_database_error().and_then(|d| d.code()) {
+        Some(code) => StorageError::Internal(format!("SQLSTATE {code}: {e}")),
+        None => StorageError::Internal(e.to_string()),
+    }
+}
 
 /// Metadata for a single index, used during write-path GSI/LSI sync.
 pub(crate) struct IndexMeta {
-    pub(super) _index_name: String,
     pub(super) index_id: String,
     pub(super) index_type: String,
     pub(super) key_schema: Vec<KeySchemaElement>,
@@ -33,8 +44,8 @@ pub(crate) async fn fetch_indexes_for_table(
     table_id: &str,
     pool: &sqlx::PgPool,
 ) -> Result<Vec<IndexMeta>, StorageError> {
-    let rows: Vec<(String, String, String, serde_json::Value, serde_json::Value, Option<i32>)> = sqlx::query_as(
-        "SELECT index_name, index_id, index_type, key_schema, projection, propagation_delay_ms FROM indexes WHERE table_id = $1",
+    let rows: Vec<(String, String, serde_json::Value, serde_json::Value, Option<i32>)> = sqlx::query_as(
+        "SELECT index_id, index_type, key_schema, projection, propagation_delay_ms FROM indexes WHERE table_id = $1",
     )
     .bind(table_id)
     .fetch_all(pool)
@@ -42,13 +53,12 @@ pub(crate) async fn fetch_indexes_for_table(
     .map_err(|e| StorageError::Internal(e.to_string()))?;
 
     rows.into_iter()
-        .map(|(name, id, idx_type, ks_json, proj_json, delay)| {
+        .map(|(id, idx_type, ks_json, proj_json, delay)| {
             let key_schema: Vec<KeySchemaElement> = serde_json::from_value(ks_json)
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
             let projection: Projection = serde_json::from_value(proj_json)
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
             Ok(IndexMeta {
-                _index_name: name,
                 index_id: id,
                 index_type: idx_type,
                 key_schema,
@@ -124,11 +134,10 @@ pub(super) fn effective_delay(idx: &IndexMeta, system_default: u64) -> u64 {
 ///
 /// Called within the same PG transaction as the base table write.
 /// Only processes indexes where `effective_delay == 0`. Async indexes are
-/// handled by `enqueue_async_indexes` after the transaction commits.
+/// handled by the persistent `gsi_pending` queue after the transaction commits.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_indexes(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    _table_id: &str,
     base_key_schema: &[KeySchemaElement],
     attr_defs: &[AttributeDefinition],
     indexes: &[IndexMeta],
@@ -147,8 +156,7 @@ pub(crate) async fn sync_indexes(
         // Delete old index row if the old item had index keys
         if let Some(old) = old_item {
             if item_has_index_keys(old, &idx.key_schema) {
-                delete_index_row_multi(tx, &idx_table, old, base_key_schema, attr_defs, &base_sks)
-                    .await?;
+                delete_index_row_multi(tx, &idx_table, old, base_key_schema, &base_sks).await?;
             }
         }
 
@@ -164,7 +172,6 @@ pub(crate) async fn sync_indexes(
                     &projected,
                     &idx.key_schema,
                     base_key_schema,
-                    attr_defs,
                     &idx_sks,
                     &base_sks,
                 )
@@ -185,13 +192,40 @@ pub(crate) fn has_async_indexes(indexes: &[IndexMeta], system_default_delay: u64
         .any(|idx| idx.index_type != "LSI" && effective_delay(idx, system_default_delay) != 0)
 }
 
+/// Build the self-describing apply context for a write's async GSIs.
+///
+/// Captures the base key schema, attribute definitions, and the definition of
+/// each GSI that propagates asynchronously, so the queue worker can apply the
+/// update without reading the catalog. Call only when [`has_async_indexes`]
+/// returned `true`; the returned context then has at least one index.
+pub(crate) fn async_index_context(
+    base_key_schema: &[KeySchemaElement],
+    attr_defs: &[AttributeDefinition],
+    indexes: &[IndexMeta],
+    system_default_delay: u64,
+) -> GsiApplyContext {
+    let index_defs = indexes
+        .iter()
+        .filter(|idx| idx.index_type != "LSI" && effective_delay(idx, system_default_delay) != 0)
+        .map(|idx| GsiIndexDef {
+            index_id: idx.index_id.clone(),
+            key_schema: idx.key_schema.clone(),
+            projection: idx.projection.clone(),
+        })
+        .collect();
+    GsiApplyContext {
+        base_key_schema: base_key_schema.to_vec(),
+        attribute_definitions: attr_defs.to_vec(),
+        indexes: index_defs,
+    }
+}
+
 /// Delete a row from an index table using base table key columns.
 pub(crate) async fn delete_index_row_multi(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     idx_table: &str,
     item: &Item,
     base_ks: &[KeySchemaElement],
-    _attr_defs: &[AttributeDefinition],
     base_sks: &[(&str, ScalarAttributeType)],
 ) -> Result<(), StorageError> {
     let base_pk_text = composite_pk_to_text(item, base_ks)?;
@@ -224,10 +258,7 @@ pub(crate) async fn delete_index_row_multi(
         }
     }
 
-    query
-        .execute(&mut **tx)
-        .await
-        .map_err(|e| StorageError::Internal(e.to_string()))?;
+    query.execute(&mut **tx).await.map_err(db_error)?;
     Ok(())
 }
 
@@ -240,7 +271,6 @@ pub(crate) async fn insert_index_row_multi(
     projected: &Item,
     index_ks: &[KeySchemaElement],
     base_ks: &[KeySchemaElement],
-    _attr_defs: &[AttributeDefinition],
     idx_sks: &[(&str, ScalarAttributeType)],
     base_sks: &[(&str, ScalarAttributeType)],
 ) -> Result<(), StorageError> {
@@ -305,9 +335,6 @@ pub(crate) async fn insert_index_row_multi(
     // Bind item_data
     query = query.bind(item_json);
 
-    query
-        .execute(&mut **tx)
-        .await
-        .map_err(|e| StorageError::Internal(e.to_string()))?;
+    query.execute(&mut **tx).await.map_err(db_error)?;
     Ok(())
 }
