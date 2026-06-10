@@ -7,8 +7,8 @@ use std::collections::HashMap;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
-    Expr, ExpressionMaps, Token, parse_condition_with_depth_limit, tokenize_with_limit,
-    validate_no_reserved_words,
+    Expr, ExpressionKind, ExpressionMaps, PathElement, Token, parse_condition_with_depth_limit,
+    parse_projection, tokenize_for, tokenize_with_limit, validate_no_reserved_words,
 };
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{AttributeValue, ConditionalOperator, ExpectedAttributeValue};
@@ -67,9 +67,12 @@ pub fn parse_optional_condition(
 ) -> Result<Option<Expr>, DynamoDbError> {
     match expr {
         Some(s) if !s.is_empty() => {
-            let tokens = tokenize_expression(s, limits)?;
-            let ast = parse_condition_with_depth_limit(&tokens, limits.max_expression_depth)?;
-            Ok(Some(ast))
+            let parsed = tokenize_expression(s, limits).and_then(|tokens| {
+                parse_condition_with_depth_limit(&tokens, limits.max_expression_depth)
+            });
+            parsed
+                .map(Some)
+                .map_err(|e| prefix_expression_error(e, ExpressionKind::Condition))
         }
         _ => Ok(None),
     }
@@ -88,7 +91,7 @@ pub fn parse_optional_filter(
     limits: &LimitsConfig,
 ) -> Result<Option<Expr>, DynamoDbError> {
     parse_optional_condition(expr, limits)
-        .map_err(|e| prefix_expression_error(e, "FilterExpression"))
+        .map_err(|e| prefix_expression_error(e, ExpressionKind::Filter))
 }
 
 /// Resolve a condition from either `ConditionExpression` or legacy `Expected`.
@@ -147,17 +150,114 @@ pub fn resolve_condition(
     Ok((condition, maps))
 }
 
+/// Tokenize, reserved-word check, and parse a `ProjectionExpression`.
+///
+/// Errors carry the `ProjectionExpression` prefix, matching Amazon DynamoDB.
+///
+/// # Errors
+///
+/// Returns `DynamoDbError::ValidationException` for syntax or reserved-word errors.
+pub fn parse_projection_expr(
+    proj_str: &str,
+    limits: &LimitsConfig,
+) -> Result<Vec<Vec<PathElement>>, DynamoDbError> {
+    let result = tokenize_for(
+        proj_str,
+        limits.max_expression_tokens,
+        ExpressionKind::Projection,
+    )
+    .and_then(|tokens| {
+        if limits.enforce_reserved_keywords {
+            validate_no_reserved_words(&tokens)?;
+        }
+        parse_projection(&tokens)
+    });
+    result.map_err(|e| prefix_expression_error(e, ExpressionKind::Projection))
+}
+
 /// Prefix an expression error with the expression type, matching DynamoDB's format.
-/// If the error already starts with "Invalid", it's returned as-is.
-pub fn prefix_expression_error(err: DynamoDbError, expr_type: &str) -> DynamoDbError {
+///
+/// `FilterExpression` shares the condition parser, so its errors arrive labelled
+/// `ConditionExpression`; those are relabelled to `expr_type`. Errors already
+/// labelled with another expression type, or non-expression validation errors,
+/// are returned unchanged.
+pub fn prefix_expression_error(err: DynamoDbError, kind: ExpressionKind) -> DynamoDbError {
     match err {
         DynamoDbError::ValidationException(msg) => {
-            if msg.starts_with("Invalid ") || msg.starts_with("1 validation") {
+            if let Some(rest) = msg.strip_prefix("Invalid ConditionExpression:") {
+                DynamoDbError::ValidationException(format!("Invalid {kind}:{rest}"))
+            } else if let Some(rest) = msg.strip_prefix("Invalid expression:") {
+                DynamoDbError::ValidationException(format!("Invalid {kind}:{rest}"))
+            } else if msg.starts_with("Invalid ") || msg.starts_with("1 validation") {
                 DynamoDbError::ValidationException(msg)
             } else {
-                DynamoDbError::ValidationException(format!("Invalid {expr_type}: {msg}"))
+                DynamoDbError::ValidationException(format!("Invalid {kind}: {msg}"))
             }
         }
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use extenddb_core::limits::LimitsConfig;
+
+    const CONDITION_REDUNDANT: &str =
+        "Invalid ConditionExpression: The expression has redundant parentheses;";
+
+    #[test]
+    fn condition_redundant_parens_rejected_with_canonical_message() {
+        let limits = LimitsConfig::default();
+        for expr in [
+            "((a = :v))",
+            "(((a = :v)))",
+            "((a = :v AND b = :v2))",
+            "((NOT (a = :v)))",
+        ] {
+            let err = parse_optional_condition(Some(expr), &limits).unwrap_err();
+            assert!(
+                matches!(&err, DynamoDbError::ValidationException(msg) if msg == CONDITION_REDUNDANT),
+                "expr {expr}: got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn condition_valid_parens_accepted() {
+        let limits = LimitsConfig::default();
+        for expr in [
+            "(a = :v)",
+            "(a = :v) AND (b = :v2)",
+            "((a = :v) AND (b = :v2))",
+            "(NOT (a = :v))",
+        ] {
+            assert!(
+                parse_optional_condition(Some(expr), &limits).is_ok(),
+                "expr {expr} should parse"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_redundant_parens_rejected_with_filter_label() {
+        let limits = LimitsConfig::default();
+        let err = parse_optional_filter(Some("((a = :v))"), &limits).unwrap_err();
+        assert!(
+            matches!(&err, DynamoDbError::ValidationException(msg)
+                if msg == "Invalid FilterExpression: The expression has redundant parentheses;"),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn filter_parser_errors_carry_filter_label() {
+        let limits = LimitsConfig::default();
+        let err = parse_optional_filter(Some("a"), &limits).unwrap_err();
+        assert!(
+            matches!(&err, DynamoDbError::ValidationException(msg)
+                if msg.starts_with("Invalid FilterExpression:")),
+            "got {err:?}"
+        );
     }
 }
