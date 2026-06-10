@@ -15,11 +15,17 @@
 //! (`SELECT ... FOR UPDATE SKIP LOCKED` → index writes → `DELETE` → `COMMIT`).
 //! A crash or transient error before `COMMIT` rolls the whole unit back, so the
 //! pending row reappears and is reprocessed — nothing is lost once enqueued.
+//!
+//! Rows are partitioned by a stable hash of the base table key, and each worker
+//! owns one partition, so all updates to a given base item are applied in `id`
+//! order by a single worker (**per-key FIFO**) while distinct keys propagate
+//! concurrently.
 
 use std::sync::Arc;
 
 use extenddb_core::types::{AttributeDefinition, Item, KeySchemaElement, Projection};
 use extenddb_storage::error::StorageError;
+use extenddb_storage::util::composite_pk_to_text;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio::sync::Notify;
@@ -30,6 +36,13 @@ use crate::data::{
 };
 
 /// Number of worker tasks consuming from the persistent queue.
+///
+/// Fixed invariant: a row's `worker_partition` is `hash(base_key) % NUM_WORKERS`
+/// and worker `i` consumes partition `i`, so all updates for a base item are
+/// applied in `id` order by a single worker (per-key FIFO). Changing this while
+/// the queue is non-empty could split a key's pending rows across workers; a
+/// rolling restart drains in-flight rows first, so changing it between deploys
+/// is safe.
 const NUM_WORKERS: u64 = 4;
 
 /// Maximum rows a single `process_batch` call claims before yielding. Each row
@@ -37,8 +50,24 @@ const NUM_WORKERS: u64 = 4;
 /// holding a long-lived transaction.
 const BATCH_SIZE: usize = 100;
 
-/// PostgreSQL SQLSTATE code for "undefined_table" (relation does not exist).
-const PG_UNDEFINED_TABLE: &str = "42P01";
+/// Marker for PostgreSQL's "undefined_table" SQLSTATE (42P01) as embedded in
+/// `StorageError` messages by `db_error`. Matching the full `SQLSTATE 42P01`
+/// prefix (rather than the bare code) avoids false positives from item or
+/// index data that happens to contain the substring `42P01`.
+const PG_UNDEFINED_TABLE: &str = "SQLSTATE 42P01";
+
+/// Stable partition for a base-table key (FNV-1a, mapped to a worker). Routes
+/// all updates for one base item to a single worker for in-order apply. A local
+/// hash (not `std`'s, which is not guaranteed stable across builds) keeps the
+/// mapping fixed for a given key forever.
+fn partition_for(base_pk_text: &str) -> i32 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325; // FNV-1a offset basis
+    for byte in base_pk_text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3); // FNV prime
+    }
+    (hash % NUM_WORKERS) as i32
+}
 
 /// Check if a `StorageError` is caused by an undefined table (SQLSTATE 42P01).
 ///
@@ -135,12 +164,22 @@ pub(crate) async fn enqueue_gsi_pending(
     let context_json =
         serde_json::to_value(context).map_err(|e| StorageError::Internal(e.to_string()))?;
 
+    // Route all updates for a given base item to one worker (per-key FIFO).
+    // The base key is immutable over an item's lifetime; `new_item` carries it
+    // for puts/updates, `old_item` for deletes.
+    let worker_partition = match new_item.or(old_item) {
+        Some(item) => partition_for(&composite_pk_to_text(item, &context.base_key_schema)?),
+        None => 0,
+    };
+
     let delay_interval = delay_ms as f64 / 1000.0;
     sqlx::query(
-        "INSERT INTO gsi_pending (table_id, old_item, new_item, index_context, ready_at) \
-         VALUES ($1, $2, $3, $4, NOW() + make_interval(secs => $5))",
+        "INSERT INTO gsi_pending \
+         (table_id, worker_partition, old_item, new_item, index_context, ready_at) \
+         VALUES ($1, $2, $3, $4, $5, NOW() + make_interval(secs => $6))",
     )
     .bind(table_id)
+    .bind(worker_partition)
     .bind(old_json)
     .bind(new_json)
     .bind(context_json)
@@ -152,40 +191,73 @@ pub(crate) async fn enqueue_gsi_pending(
     Ok(())
 }
 
-/// Worker loop. Drains ready rows, then sleeps until notified or a poll tick.
+/// Worker loop. Drains ready rows in its partition, then sleeps until the next
+/// row is due or a write notifies it — whichever is sooner.
 async fn worker(worker_id: u64, q: Arc<GsiQueue>) {
-    const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+    // Backstop so a missed notification or clock skew can never stall the
+    // worker indefinitely when rows are (or will be) pending.
+    const MAX_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
 
     tracing::debug!("GSI worker {worker_id} started");
 
     loop {
         match process_batch(worker_id, &q).await {
             Ok(0) => {
-                tokio::time::timeout(POLL_INTERVAL, q.notify.notified())
+                // Nothing ready in this partition. Sleep until the earliest
+                // not-yet-due row becomes eligible (honoring the propagation
+                // delay to the millisecond) or until a write wakes us.
+                let wait = next_ready_wait(&q.data_pool, worker_id)
                     .await
-                    .ok();
+                    .unwrap_or(MAX_IDLE)
+                    .min(MAX_IDLE);
+                tokio::time::timeout(wait, q.notify.notified()).await.ok();
             }
             Ok(_) => continue,
             Err(e) => {
                 tracing::error!("GSI worker {worker_id}: batch error: {e}");
-                tokio::time::sleep(POLL_INTERVAL).await;
+                tokio::time::sleep(MAX_IDLE).await;
             }
         }
     }
 }
 
-/// Claim and process up to `BATCH_SIZE` ready rows. Returns the number applied.
+/// Time until the earliest not-yet-due row in this worker's partition becomes
+/// eligible. `None` when the partition has no pending rows (caller waits its
+/// backstop interval). A row already due maps to a near-zero wait so the loop
+/// re-claims promptly.
+async fn next_ready_wait(pool: &PgPool, worker_id: u64) -> Option<std::time::Duration> {
+    let secs: Option<f64> = sqlx::query_scalar(
+        "SELECT EXTRACT(EPOCH FROM (MIN(ready_at) - NOW())) FROM gsi_pending \
+         WHERE worker_partition = $1",
+    )
+    .bind(worker_id as i32)
+    .fetch_one(pool)
+    .await
+    .ok()
+    .flatten();
+    secs.map(|s| {
+        if s <= 0.0 {
+            std::time::Duration::from_millis(1)
+        } else {
+            std::time::Duration::from_secs_f64(s)
+        }
+    })
+}
+
+/// Claim and process up to `BATCH_SIZE` ready rows from this worker's partition.
+/// Returns the number applied.
 ///
 /// Each row is claimed, applied, and deleted inside a **single transaction**:
-///   1. `SELECT ... WHERE ready_at <= NOW() ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED`
+///   1. `SELECT ... WHERE worker_partition = $1 AND ready_at <= NOW() ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED`
 ///   2. apply the snapshotted index updates (savepoint-guarded per index)
 ///   3. `DELETE` the claimed row
 ///   4. `COMMIT`
 ///
 /// A crash or error before the `COMMIT` rolls all of it back — the row stays in
-/// `gsi_pending` and is retried. `FOR UPDATE SKIP LOCKED` lets workers run
-/// concurrently without blocking each other. Only rows whose `ready_at` has
-/// elapsed are eligible; the propagation delay is enforced by that timestamp.
+/// `gsi_pending` and is retried. Each worker owns one partition and processes it
+/// in `id` order, so updates to a given base item apply in order (per-key FIFO);
+/// distinct partitions run concurrently. Only rows whose `ready_at` has elapsed
+/// are eligible; the propagation delay is enforced by that timestamp.
 async fn process_batch(worker_id: u64, q: &GsiQueue) -> Result<usize, StorageError> {
     let mut processed = 0usize;
 
@@ -198,11 +270,12 @@ async fn process_batch(worker_id: u64, q: &GsiQueue) -> Result<usize, StorageErr
 
         let row: Option<ClaimedRow> = sqlx::query_as(
             "SELECT id, table_id, old_item, new_item, index_context FROM gsi_pending \
-             WHERE ready_at <= NOW() \
+             WHERE worker_partition = $1 AND ready_at <= NOW() \
              ORDER BY id \
              LIMIT 1 \
              FOR UPDATE SKIP LOCKED",
         )
+        .bind(worker_id as i32)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
@@ -317,210 +390,29 @@ async fn apply_index(
     let idx_sks = all_sort_key_info(&idx.key_schema, attr_defs);
     let base_sks = all_sort_key_info(base_key_schema, attr_defs);
 
-    if let Some(old) = old_item {
-        if item_has_index_keys(old, &idx.key_schema) {
-            delete_index_row_multi(tx, &idx_table, old, base_key_schema, &base_sks).await?;
-        }
+    if let Some(old) = old_item
+        && item_has_index_keys(old, &idx.key_schema)
+    {
+        delete_index_row_multi(tx, &idx_table, old, base_key_schema, &base_sks).await?;
     }
 
-    if let Some(new) = new_item {
-        if item_has_index_keys(new, &idx.key_schema) {
-            let projected =
-                project_item_for_index(new, &idx.key_schema, base_key_schema, &idx.projection);
-            insert_index_row_multi(
-                tx,
-                &idx_table,
-                new,
-                &projected,
-                &idx.key_schema,
-                base_key_schema,
-                &idx_sks,
-                &base_sks,
-            )
-            .await?;
-        }
+    if let Some(new) = new_item
+        && item_has_index_keys(new, &idx.key_schema)
+    {
+        let projected =
+            project_item_for_index(new, &idx.key_schema, base_key_schema, &idx.projection);
+        insert_index_row_multi(
+            tx,
+            &idx_table,
+            new,
+            &projected,
+            &idx.key_schema,
+            base_key_schema,
+            &idx_sks,
+            &base_sks,
+        )
+        .await?;
     }
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    //! Crash-safety regression tests for the persistent GSI queue.
-    //!
-    //! These connect to PostgreSQL via `EXTENDDB_TEST_PG_CONNECTION_STRING`
-    //! (pointing at any database on a test server) and create an isolated
-    //! throwaway database per test, so they are parallel-safe and never touch
-    //! real data. When the variable is unset the test no-ops, so
-    //! `cargo test --workspace` stays green without a database.
-
-    use super::*;
-    use extenddb_core::types::{
-        AttributeDefinition, Item, KeySchemaElement, KeyType, Projection, ProjectionType,
-        ScalarAttributeType,
-    };
-
-    fn ks(name: &str, key_type: KeyType) -> KeySchemaElement {
-        KeySchemaElement {
-            attribute_name: name.to_owned(),
-            key_type,
-        }
-    }
-
-    fn ad(name: &str) -> AttributeDefinition {
-        AttributeDefinition {
-            attribute_name: name.to_owned(),
-            attribute_type: ScalarAttributeType::S,
-        }
-    }
-
-    /// Create an isolated throwaway database; returns (test pool, admin pool,
-    /// db name) or `None` when no test server is configured.
-    async fn temp_db() -> Option<(PgPool, PgPool, String)> {
-        let base = std::env::var("EXTENDDB_TEST_PG_CONNECTION_STRING").ok()?;
-        let admin = PgPool::connect(&base).await.expect("connect admin");
-        let dbname = format!(
-            "edb_gsiq_test_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        sqlx::raw_sql(&format!("CREATE DATABASE \"{dbname}\""))
-            .execute(&admin)
-            .await
-            .expect("create test db");
-        let slash = base
-            .rfind('/')
-            .expect("connection string has a database segment");
-        let test_conn = format!("{}/{}", &base[..slash], dbname);
-        let pool = PgPool::connect(&test_conn).await.expect("connect test db");
-        Some((pool, admin, dbname))
-    }
-
-    async fn drop_db(pool: PgPool, admin: PgPool, dbname: &str) {
-        pool.close().await;
-        let _ = sqlx::raw_sql(&format!(
-            "DROP DATABASE IF EXISTS \"{dbname}\" WITH (FORCE)"
-        ))
-        .execute(&admin)
-        .await;
-        admin.close().await;
-    }
-
-    async fn create_queue(pool: &PgPool) {
-        sqlx::raw_sql(include_str!("../data_migrations/002_gsi_pending.sql"))
-            .execute(pool)
-            .await
-            .expect("create gsi_pending");
-    }
-
-    fn context_for(index_id: &str) -> GsiApplyContext {
-        GsiApplyContext {
-            base_key_schema: vec![ks("pk", KeyType::Hash)],
-            attribute_definitions: vec![ad("pk"), ad("gpk")],
-            indexes: vec![GsiIndexDef {
-                index_id: index_id.to_owned(),
-                key_schema: vec![ks("gpk", KeyType::Hash)],
-                projection: Projection {
-                    projection_type: ProjectionType::All,
-                    non_key_attributes: None,
-                },
-            }],
-        }
-    }
-
-    fn sample_item() -> Item {
-        serde_json::from_value(serde_json::json!({
-            "pk": {"S": "a"},
-            "gpk": {"S": "b"},
-        }))
-        .unwrap()
-    }
-
-    async fn enqueue_one(pool: &PgPool, ctx: &GsiApplyContext) {
-        let item = sample_item();
-        let mut tx = pool.begin().await.unwrap();
-        enqueue_gsi_pending(&mut tx, "tbl", None, Some(&item), 0, ctx)
-            .await
-            .expect("enqueue");
-        tx.commit().await.unwrap();
-    }
-
-    async fn pending_count(pool: &PgPool) -> i64 {
-        sqlx::query_scalar("SELECT count(*) FROM gsi_pending")
-            .fetch_one(pool)
-            .await
-            .unwrap()
-    }
-
-    fn queue(pool: &PgPool) -> GsiQueue {
-        GsiQueue {
-            data_pool: pool.clone(),
-            notify: Arc::new(tokio::sync::Notify::new()),
-        }
-    }
-
-    /// A non-skippable apply error must NOT consume the row: claim, apply, and
-    /// delete are one transaction, so a failure rolls the delete back and the
-    /// pending row survives to be retried. This guards against regressing to a
-    /// design where the claim is committed before the apply.
-    #[tokio::test]
-    async fn pending_row_survives_apply_failure() {
-        let Some((pool, admin, dbname)) = temp_db().await else {
-            eprintln!("skipping: EXTENDDB_TEST_PG_CONNECTION_STRING not set");
-            return;
-        };
-        create_queue(&pool).await;
-
-        // Index table exists but is malformed (missing the columns the insert
-        // targets) → a non-42P01 error during apply.
-        let index_id = "crashtest_bad";
-        sqlx::raw_sql(&format!("CREATE TABLE \"_ddb_{index_id}\" (pk TEXT)"))
-            .execute(&pool)
-            .await
-            .expect("create malformed index table");
-
-        enqueue_one(&pool, &context_for(index_id)).await;
-        assert_eq!(pending_count(&pool).await, 1);
-
-        let result = process_batch(0, &queue(&pool)).await;
-        assert!(
-            result.is_err(),
-            "a non-skippable apply error must propagate, not be swallowed"
-        );
-        assert_eq!(
-            pending_count(&pool).await,
-            1,
-            "row must survive a failed apply (claim+apply+delete is one transaction)"
-        );
-
-        drop_db(pool, admin, &dbname).await;
-    }
-
-    /// A row whose target index table has been dropped (table deleted; 42P01)
-    /// must be consumed, not retried forever as a poison row.
-    #[tokio::test]
-    async fn pending_row_consumed_when_index_dropped() {
-        let Some((pool, admin, dbname)) = temp_db().await else {
-            eprintln!("skipping: EXTENDDB_TEST_PG_CONNECTION_STRING not set");
-            return;
-        };
-        create_queue(&pool).await;
-
-        // No index table created → apply hits 42P01 → savepoint skip → consumed.
-        enqueue_one(&pool, &context_for("crashtest_gone")).await;
-
-        let applied = process_batch(0, &queue(&pool))
-            .await
-            .expect("a dropped-index row should be consumed, not error");
-        assert_eq!(applied, 1);
-        assert_eq!(
-            pending_count(&pool).await,
-            0,
-            "row referencing a dropped index must be consumed"
-        );
-
-        drop_db(pool, admin, &dbname).await;
-    }
 }

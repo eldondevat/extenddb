@@ -280,6 +280,35 @@ class TestCliLifecycle:
         assert os.path.isfile(os.path.join(cli_env["tls_dir"], "cert.pem"))
         assert os.path.isfile(os.path.join(cli_env["tls_dir"], "key.pem"))
 
+    def test_data_migrations_tracked(self, cli_env):
+        """init records every data migration in the data DB's schema_history.
+
+        Validates the data-migration registry: migrations are tracked (so
+        `extenddb migrate` knows what is pending and never re-runs an applied
+        one), and the GSI-pending migration is among them.
+        """
+        import psycopg2
+
+        result = _run_extenddb(
+            "init", *_init_args(cli_env),
+            config=cli_env["config_path"],
+            env_override={"EXTENDDB_ADMIN_PASSWORD": "TestPass1!"},
+        )
+        assert result.returncode == 0
+
+        # The data database is the catalog name without the "_catalog" suffix.
+        data_db = cli_env["db_name"][: -len("_catalog")]
+        conn = psycopg2.connect(PG_ADMIN_CONN + "/" + data_db)
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT filename FROM schema_history ORDER BY filename")
+                tracked = {row[0] for row in cur.fetchall()}
+        finally:
+            conn.close()
+
+        assert "001_data_schema.sql" in tracked, tracked
+        assert "002_gsi_pending.sql" in tracked, tracked
+
     def test_init_serve_status_stop(self, cli_env):
         """Full lifecycle: init → serve → status → stop."""
         # Init

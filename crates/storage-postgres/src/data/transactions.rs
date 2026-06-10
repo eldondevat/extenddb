@@ -203,10 +203,8 @@ impl PostgresEngine {
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-        if needs_notify {
-            if let Some(ref q) = self.gsi_queue {
-                q.notify_workers();
-            }
+        if needs_notify && let Some(ref q) = self.gsi_queue {
+            q.notify_workers();
         }
 
         Ok(())
