@@ -34,15 +34,14 @@ import uuid
 
 import urllib3
 
-# Reuse the CLI-lifecycle infrastructure (lifecycle control, isolated per-test
-# deployment, cleanup). `cli_env` is imported so pytest exposes it to the tests.
-from test_cli_lifecycle import (  # noqa: F401  (cli_env used as a fixture)
+# Reuse the shared CLI-lifecycle infrastructure (lifecycle control, isolated
+# per-test deployment, cleanup). The `cli_env` fixture is provided by conftest.
+from lifecycle_helpers import (
     PG_ADMIN_CONN,
     _init_args,
     _patch_config_port,
     _run_extenddb,
     _wait_for_server,
-    cli_env,
 )
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
