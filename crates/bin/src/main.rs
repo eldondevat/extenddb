@@ -7,6 +7,7 @@
 //! `serve`, `init`, `destroy`, `verify`, `migrate`, `status`, `stop`, `settings`.
 //! Running with no subcommand prints version information.
 
+mod backends;
 mod cmd_catalog_check;
 mod cmd_destroy;
 mod cmd_init;
@@ -65,6 +66,9 @@ enum Command {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Link every backend enabled at build time so its registrations are present
+    // before any command resolves a backend by name.
+    backends::link_all();
     let cli = Cli::parse();
 
     if cli.version {

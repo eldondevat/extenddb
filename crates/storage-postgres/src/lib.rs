@@ -38,6 +38,15 @@ pub use config::PostgresStorageConfig;
 pub use config::parse_connection_string;
 pub use credential_store::DbCredentialStore;
 
+/// Link this backend into a consuming binary so its `inventory::submit!`
+/// registrations are retained.
+///
+/// Registrations live in this crate and survive only if the crate is linked,
+/// which the linker does only when it is referenced. The `extenddb` binary's
+/// `backends` module calls this for every enabled backend. The function body is
+/// intentionally empty; being a real, called symbol is its entire purpose.
+pub fn link() {}
+
 // Auto-register the Postgres backend at compile time
 inventory::submit! {
     extenddb_storage::bootstrapper::BackendRegistration {

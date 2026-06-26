@@ -14,6 +14,14 @@ path = "src/main.rs"
 [features]
 default = ["postgres"]
 postgres = ["extenddb-storage-postgres"]
+sqlite = ["extenddb-storage-sqlite"]
+# Build the SQLite backend in its zero-config, ephemeral in-memory mode.
+sqlite-memory = ["sqlite", "extenddb-storage-sqlite/memory"]
+# Developer mode: plain HTTP on loopback, open authorization (SigV4 still
+# enforced), seeded dev credential. A build-time profile for local/CI only; it
+# is incompatible with the production Postgres backend (enforced at compile
+# time in `backends.rs`). Combine with `sqlite` or `sqlite-memory`.
+dev-mode = []
 
 [dependencies]
 extenddb-auth = { workspace = true }
@@ -22,6 +30,7 @@ extenddb-core = { workspace = true }
 extenddb-engine = { workspace = true }
 extenddb-storage = { workspace = true }
 extenddb-storage-postgres = { workspace = true, optional = true }
+extenddb-storage-sqlite = { workspace = true, optional = true }
 extenddb-server = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }

@@ -44,6 +44,76 @@ pub struct ServeArgs {
 /// Bind the listening socket, daemonize, then start the tokio runtime.
 /// Binding before forking ensures port conflicts are reported to stderr
 /// before the parent process exits (D-4).
+/// Seed (or refresh) the developer-mode credential and return its access key id.
+///
+/// Dev mode verifies SigV4 exactly like production, so the server must know the
+/// credential the SDK signs with. To stay a drop-in for DynamoDB Local:
+///
+///  * If `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` are set in the server's
+///    environment, the server **adopts and verifies against them**. In the
+///    common CI case the SDK and the co-located server read the same env, so
+///    the user changes nothing but the endpoint URL.
+///  * Otherwise it seeds AWS's documented example credential as a well-known
+///    default the user can point any SDK at.
+///
+/// This mirrors the admin-credential pattern (env-or-default), differing only in
+/// that the default is well-known rather than randomly generated, because an SDK
+/// must know the credential up front (it cannot read a printed banner). Seeding
+/// goes through the generic `ManagementStore` surface, so it is backend-agnostic.
+#[cfg(feature = "dev-mode")]
+async fn seed_dev_credential(
+    catalog_store: &dyn extenddb_storage::CatalogStore,
+) -> anyhow::Result<String> {
+    use extenddb_storage::management_store::OpError;
+
+    // AWS's documented example credential (recognised everywhere and allowlisted
+    // by secret scanners): the zero-config default users point their SDK at.
+    const DEFAULT_ACCESS_KEY_ID: &str = "AKIAIOSFODNN7EXAMPLE";
+    const DEFAULT_SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+
+    let access_key_id = std::env::var("AWS_ACCESS_KEY_ID")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_ACCESS_KEY_ID.to_owned());
+    let secret = std::env::var("AWS_SECRET_ACCESS_KEY")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_SECRET.to_owned());
+
+    // The credential store dispatches on the access-key prefix; keep that
+    // invariant intact rather than special-casing it for dev mode.
+    if !access_key_id.starts_with("AKIA") {
+        anyhow::bail!(
+            "dev credential AWS_ACCESS_KEY_ID must be AKIA-shaped (got '{access_key_id}'); \
+             use e.g. AKIAIOSFODNN7EXAMPLE, or unset it to use the default."
+        );
+    }
+
+    // The default account is created during bootstrap (by `init`, or by
+    // bootstrap-on-serve for in-memory deployments).
+    let accounts = catalog_store
+        .list_all_accounts()
+        .await
+        .map_err(|e| anyhow::anyhow!("dev mode: failed to list accounts: {e:?}"))?;
+    let account_id = accounts
+        .first()
+        .map(|(id, _)| id.clone())
+        .ok_or_else(|| anyhow::anyhow!("dev mode: no account found (catalog not bootstrapped)"))?;
+
+    match catalog_store.create_user(&account_id, "dev", None).await {
+        Ok(()) | Err(OpError::AlreadyExists(_)) => {}
+        Err(e) => anyhow::bail!("dev mode: failed to create dev user: {e:?}"),
+    }
+    match catalog_store
+        .import_access_key(&account_id, "dev", &access_key_id, &secret)
+        .await
+    {
+        Ok(()) | Err(OpError::AlreadyExists(_)) => {}
+        Err(e) => anyhow::bail!("dev mode: failed to import dev credential: {e:?}"),
+    }
+    Ok(access_key_id)
+}
+
 pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
     // P50: Check config file permissions before loading. The config file may
     // contain the encryption key (via `extenddb init`). Reject if more permissive
@@ -60,8 +130,9 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
     // Load config early so bind address is known before fork.
     let app_config = config::load(&args.config)?;
 
-    // D5: TLS is mandatory. Reject explicit opt-out.
-    if !app_config.server.tls.enabled {
+    // D5: TLS is mandatory — except in a dev-mode build, which deliberately
+    // serves plain HTTP on loopback for frictionless local/CI use.
+    if !cfg!(feature = "dev-mode") && !app_config.server.tls.enabled {
         anyhow::bail!("TLS is mandatory. Remove `tls.enabled = false` from your config file.");
     }
 
@@ -84,6 +155,24 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
     let catalog_version = extenddb_storage::operations::catalog_version(backend)?;
 
     let port = args.port.unwrap_or(app_config.server.port);
+
+    // Dev mode serves plain HTTP with relaxed authorization; confine it to
+    // loopback so it can never be exposed off-host.
+    if cfg!(feature = "dev-mode") {
+        let host = app_config.server.bind_addr.trim();
+        let loopback = host == "localhost"
+            || host
+                .parse::<std::net::IpAddr>()
+                .map(|ip| ip.is_loopback())
+                .unwrap_or(false);
+        if !loopback {
+            anyhow::bail!(
+                "dev-mode builds may only bind to loopback (127.0.0.1, ::1, localhost); \
+                 got server.bind_addr = '{host}'"
+            );
+        }
+    }
+
     let bind_addr = format!("{}:{}", app_config.server.bind_addr, port);
 
     // Bind in sync context — errors go to stderr before daemonizing.
@@ -120,6 +209,15 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
         println!("{banner_line1}");
         println!("{banner_line2}");
     }
+    if cfg!(feature = "dev-mode") {
+        let msg = "  DEVELOPER MODE: plain HTTP on loopback, authorization open \
+                   (SigV4 still enforced). Not for production.";
+        if args.foreground {
+            eprintln!("{msg}");
+        } else {
+            println!("{msg}");
+        }
+    }
 
     // D-3: Write PID file so `extenddb status` can report the daemon PID.
     let run_dir = config::expand_tilde(&app_config.server.run_dir);
@@ -136,6 +234,12 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
     // The PID file is still written below by `start_server`, and graceful
     // shutdown on SIGINT/SIGTERM still works.
     if !args.foreground {
+        // The listening socket bound successfully above, which proves no live
+        // server owns this port. Any existing PID file is therefore stale (a
+        // prior run that crashed or was killed without cleanup). Remove it
+        // before daemonizing so startup verification reads the new daemon's
+        // PID rather than a dead one from a previous run.
+        let _ = std::fs::remove_file(&pid_file);
         let daemon = Daemonize::new().pid_file(&pid_file);
         match daemon.execute() {
             daemonize::Outcome::Parent(Ok(_)) => {
@@ -314,6 +418,19 @@ async fn serve_inner(
     let cred_store = components.credential_store;
     let runtime_hooks = components.runtime_hooks;
 
+    // Dev mode: adopt the credential the SDK will sign with (from the standard
+    // AWS_* env) and verify against it. Seeded here so it works for both
+    // file-backed and bootstrap-on-serve (in-memory) deployments. SigV4
+    // verification is unchanged; only the IAM policy decision is opened.
+    #[cfg(feature = "dev-mode")]
+    {
+        let dev_access_key = seed_dev_credential(catalog_store.as_ref()).await?;
+        tracing::warn!(
+            "DEVELOPER MODE active — plain HTTP, authorization open (SigV4 still \
+             enforced), loopback only. Signing credential: {dev_access_key}"
+        );
+    }
+
     // Build SwrCacheConfig values from the [auth.cache] TOML section.
     let cache_cfg = &app_config.auth.cache;
     let cache_enabled = cache_cfg.enabled;
@@ -430,7 +547,7 @@ async fn serve_inner(
     // P120e: Create metrics collector early so workers can record health.
     let metrics = Arc::new(extenddb_core::metrics::MetricsCollector::new());
 
-    let tls_enabled = app_config.server.tls.enabled;
+    let tls_enabled = app_config.server.tls.enabled && !cfg!(feature = "dev-mode");
 
     // P53: Resolve import and export path lists. Supports both the new
     // [import]/[export] sections and the deprecated import_export_root.
@@ -551,6 +668,7 @@ async fn serve_inner(
         ),
         metrics: metrics.clone(),
         tls_enabled,
+        dev_mode: cfg!(feature = "dev-mode"),
         import_paths,
         export_paths,
         throttle: throttle.clone(),
