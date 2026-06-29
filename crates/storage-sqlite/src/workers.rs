@@ -395,7 +395,6 @@ async fn next_ready_delay(engine: &SqliteEngine) -> Result<Option<Duration>, Sto
 /// rolls back and the rows are retried — at-least-once, and the index writes
 /// are idempotent. Returns the number of rows processed.
 async fn process_gsi_batch(engine: &SqliteEngine) -> Result<usize, StorageError> {
-    let system_delay = engine.gsi_default_delay();
     let _writer = engine.write_lock.lock().await;
     let mut tx = engine
         .pool
@@ -404,10 +403,12 @@ async fn process_gsi_batch(engine: &SqliteEngine) -> Result<usize, StorageError>
         .map_err(|e| StorageError::Internal(e.to_string()))?;
 
     let now = crate::sqlite_util::format_timestamp(time::OffsetDateTime::now_utc());
-    let rows: Vec<(i64, String, Option<String>, Option<String>)> = sqlx::query_as(
+    // Drain in `id` order; per-partition `ready_at` is monotonic, so this
+    // preserves per-key FIFO. Each row is self-describing via `index_context`.
+    let rows: Vec<(Option<String>, Option<String>, String)> = sqlx::query_as(
         "DELETE FROM gsi_pending WHERE id IN ( \
              SELECT id FROM gsi_pending WHERE ready_at <= ? ORDER BY id LIMIT ? \
-         ) RETURNING id, table_id, old_item, new_item",
+         ) RETURNING old_item, new_item, index_context",
     )
     .bind(&now)
     .bind(GSI_BATCH)
@@ -423,7 +424,7 @@ async fn process_gsi_batch(engine: &SqliteEngine) -> Result<usize, StorageError>
     }
 
     let count = rows.len();
-    for (_id, table_id, old_json, new_json) in &rows {
+    for (old_json, new_json, ctx_json) in &rows {
         let old: Option<extenddb_core::types::Item> = old_json
             .as_deref()
             .map(serde_json::from_str)
@@ -434,8 +435,9 @@ async fn process_gsi_batch(engine: &SqliteEngine) -> Result<usize, StorageError>
             .map(serde_json::from_str)
             .transpose()
             .map_err(|e| StorageError::Internal(e.to_string()))?;
-        crate::data::apply_pending_gsi(&mut tx, table_id, old.as_ref(), new.as_ref(), system_delay)
-            .await?;
+        let context: crate::data::GsiApplyContext =
+            serde_json::from_str(ctx_json).map_err(|e| StorageError::Internal(e.to_string()))?;
+        crate::data::apply_claimed_row(&mut tx, old.as_ref(), new.as_ref(), &context).await?;
     }
 
     tx.commit()

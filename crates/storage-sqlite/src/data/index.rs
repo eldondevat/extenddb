@@ -3,18 +3,79 @@
 
 //! GSI/LSI index maintenance for the SQLite backend.
 //!
-//! Index updates are synchronous on every write (no async propagation queue):
-//! local SQLite I/O is fast and this keeps index reads strongly consistent with
-//! the base table. Index key columns follow D2 — `N` keys are stored as the
-//! order-preserving TEXT encoding, `S` as TEXT, `B` as BLOB — via [`sk_bound`].
+//! Synchronous indexes (LSIs and zero-delay GSIs) are reconciled in the base
+//! write transaction. Async GSIs are deferred via the `gsi_pending` queue —
+//! **one self-describing row per index**: each row snapshots the base key
+//! schema, attribute definitions, and its single target index definition, so
+//! the worker applies with zero catalog reads. Each row carries its index's own
+//! (jittered) propagation delay, and `ready_at` is kept monotonic within the
+//! base key's `worker_partition` so jitter cannot reorder updates to one item.
+//! Index key columns follow D2 — `N` keys are stored as the order-preserving
+//! TEXT encoding, `S` as TEXT, `B` as BLOB — via [`sk_bound`].
 
 use extenddb_core::types::{
     AttributeDefinition, Item, KeySchemaElement, Projection, ProjectionType, ScalarAttributeType,
+    TableKeyInfo,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{composite_pk_to_text, parse_sk, sk_column, sk_column_n};
+use serde::{Deserialize, Serialize};
 
 use super::{BoundValue, all_sort_key_info, index_table_name, sk_bound};
+
+/// Number of partitions a base key can hash to. Updates to one base item share
+/// a partition; `ready_at` is clamped monotonic within a partition so the
+/// single drain worker (which orders by `id`) applies them in order. More
+/// partitions reduce false serialization between unrelated keys; there is no
+/// concurrency cost because SQLite has a single writer.
+const NUM_PARTITIONS: u64 = 16;
+
+/// Stable partition for a base-table key (FNV-1a, mapped to a partition). A
+/// local hash keeps the mapping fixed for a key across builds (`std`'s hasher
+/// is not guaranteed stable).
+fn partition_for(base_pk_text: &str) -> i64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325; // FNV-1a offset basis
+    for byte in base_pk_text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3); // FNV prime
+    }
+    (hash % NUM_PARTITIONS) as i64
+}
+
+/// Jittered propagation delay (ms), uniform in `[delay_ms / 2, delay_ms]`.
+///
+/// Simulates DynamoDB's eventual-consistency variability (a fixed delay is
+/// perfectly predictable) while keeping the configured delay a meaningful lower
+/// bound — jittering all the way to ~0 would make the delay almost meaningless.
+/// `delay_ms <= 1` is returned unchanged. Callers only enqueue async indexes,
+/// so `delay_ms >= 1`.
+fn jitter_delay_ms(delay_ms: u64) -> u64 {
+    if delay_ms <= 1 {
+        delay_ms
+    } else {
+        use rand::Rng;
+        rand::rng().random_range(delay_ms / 2 + 1..=delay_ms)
+    }
+}
+
+/// A single target index definition, snapshotted at enqueue time. The
+/// propagation delay is not stored — it is already encoded in the row's
+/// `ready_at`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct GsiIndexDef {
+    pub(crate) index_id: String,
+    pub(crate) key_schema: Vec<KeySchemaElement>,
+    pub(crate) projection: Projection,
+}
+
+/// Self-describing apply context serialized into `gsi_pending.index_context`.
+/// One per row → exactly one target index, so the worker needs no catalog read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct GsiApplyContext {
+    pub(crate) base_key_schema: Vec<KeySchemaElement>,
+    pub(crate) attribute_definitions: Vec<AttributeDefinition>,
+    pub(crate) index: GsiIndexDef,
+}
 
 /// Metadata for a single index, used on the write path and by the GSI worker.
 pub(crate) struct IndexMeta {
@@ -66,23 +127,59 @@ pub(crate) fn effective_delay(idx: &IndexMeta, system_default: u64) -> u64 {
     }
 }
 
-/// Whether any index requires async propagation (a non-LSI GSI with non-zero
-/// effective delay), i.e. the write must enqueue a `gsi_pending` row.
-pub(crate) fn has_async_indexes(indexes: &[IndexMeta], system_default: u64) -> bool {
-    indexes
-        .iter()
-        .any(|idx| idx.index_type != "LSI" && effective_delay(idx, system_default) != 0)
+/// Enqueue async GSI propagation for a write: **one self-describing
+/// `gsi_pending` row per async index**, each honoring its own effective delay.
+///
+/// Returns the number of rows enqueued so callers can skip waking the worker
+/// when nothing was queued. Must run inside the base write transaction so the
+/// pending rows commit atomically with the item mutation.
+pub(crate) async fn enqueue_async_indexes(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    key_info: &TableKeyInfo,
+    indexes: &[IndexMeta],
+    old_item: Option<&Item>,
+    new_item: Option<&Item>,
+    system_default_delay: u64,
+) -> Result<usize, StorageError> {
+    let mut enqueued = 0usize;
+    for idx in indexes {
+        if idx.index_type == "LSI" {
+            continue; // LSIs are always synchronous.
+        }
+        let delay = effective_delay(idx, system_default_delay);
+        if delay == 0 {
+            continue; // Synchronous GSI — handled in-txn by sync_indexes.
+        }
+        let context = GsiApplyContext {
+            base_key_schema: key_info.key_schema.clone(),
+            attribute_definitions: key_info.attribute_definitions.clone(),
+            index: GsiIndexDef {
+                index_id: idx.index_id.clone(),
+                key_schema: idx.key_schema.clone(),
+                projection: idx.projection.clone(),
+            },
+        };
+        enqueue_gsi_pending(tx, &key_info.table_id, old_item, new_item, delay, &context).await?;
+        enqueued += 1;
+    }
+    Ok(enqueued)
 }
 
-/// Insert a pending async-GSI update inside the base write transaction (zero
-/// crash window). The row becomes eligible for the worker once `ready_at`
-/// (now + `delay_ms`) has passed.
+/// Insert one self-describing `gsi_pending` row for a single index inside the
+/// base write transaction (zero crash window).
+///
+/// `delay_ms` is the index's effective delay; a jitter in `[delay/2, delay]`
+/// is applied. `ready_at` is clamped to `max(now + jitter, MAX(ready_at) in the
+/// base key's partition)` so a later write that draws a smaller jitter can never
+/// become eligible before an earlier one — preserving per-key FIFO when the
+/// worker drains the partition in `id` order.
 pub(crate) async fn enqueue_gsi_pending(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     table_id: &str,
     old_item: Option<&Item>,
     new_item: Option<&Item>,
     delay_ms: u64,
+    context: &GsiApplyContext,
 ) -> Result<(), StorageError> {
     let old_json = old_item
         .map(serde_json::to_string)
@@ -92,18 +189,46 @@ pub(crate) async fn enqueue_gsi_pending(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| StorageError::Internal(e.to_string()))?;
-    // ready_at is computed in Rust as RFC 3339 so it compares correctly against
-    // the worker's RFC 3339 `now` cutoff.
-    let ready_at = crate::sqlite_util::format_timestamp(
+    let context_json =
+        serde_json::to_string(context).map_err(|e| StorageError::Internal(e.to_string()))?;
+
+    // Route all updates for one base item to a single partition (per-key FIFO).
+    // The base key is immutable: `new_item` carries it for puts/updates,
+    // `old_item` for deletes.
+    let worker_partition = match new_item.or(old_item) {
+        Some(item) => partition_for(&composite_pk_to_text(item, &context.base_key_schema)?),
+        None => 0,
+    };
+
+    // ready_at as RFC 3339 so it compares correctly (lexically) against the
+    // worker's RFC 3339 `now` cutoff and against other rows' ready_at.
+    let jittered = jitter_delay_ms(delay_ms);
+    let candidate = crate::sqlite_util::format_timestamp(
         time::OffsetDateTime::now_utc()
-            + time::Duration::milliseconds(i64::try_from(delay_ms).unwrap_or(i64::MAX)),
+            + time::Duration::milliseconds(i64::try_from(jittered).unwrap_or(i64::MAX)),
     );
+    // Monotonic clamp within the partition (RFC 3339 strings sort lexically).
+    let part_max: Option<String> =
+        sqlx::query_scalar("SELECT MAX(ready_at) FROM gsi_pending WHERE worker_partition = ?")
+            .bind(worker_partition)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+    let ready_at = match part_max {
+        Some(prev) if prev > candidate => prev,
+        _ => candidate,
+    };
+
     sqlx::query(
-        "INSERT INTO gsi_pending (table_id, old_item, new_item, ready_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO gsi_pending \
+         (table_id, worker_partition, old_item, new_item, index_context, ready_at) \
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(table_id)
+    .bind(worker_partition)
     .bind(&old_json)
     .bind(&new_json)
+    .bind(&context_json)
     .bind(&ready_at)
     .execute(&mut **tx)
     .await
@@ -313,86 +438,49 @@ fn is_no_such_table(e: &StorageError) -> bool {
     matches!(e, StorageError::Internal(msg) if msg.contains("no such table"))
 }
 
-/// Apply a claimed `gsi_pending` row: reconcile every async GSI of the table
-/// for the recorded base-item transition, within the worker's transaction.
-///
-/// Reads the table's key schema / attribute definitions and index set from the
-/// catalog (same file, same txn). If the table no longer exists, the row is a
-/// no-op. Missing index data tables are skipped benignly.
-pub(crate) async fn apply_pending_gsi(
+/// Apply one claimed `gsi_pending` row to its single target index, within the
+/// worker's transaction, using the row's self-describing `index_context` — no
+/// catalog read. A missing index data table (the base table was deleted while
+/// the row was in flight) is skipped benignly.
+pub(crate) async fn apply_claimed_row(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    table_id: &str,
     old_item: Option<&Item>,
     new_item: Option<&Item>,
-    system_default: u64,
+    context: &GsiApplyContext,
 ) -> Result<(), StorageError> {
-    let meta: Option<(String, String)> =
-        sqlx::query_as("SELECT key_schema, attribute_definitions FROM tables WHERE table_id = ?")
-            .bind(table_id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
-    let Some((ks_json, ad_json)) = meta else {
-        return Ok(()); // Table deleted — nothing to propagate.
-    };
-    let base_key_schema: Vec<KeySchemaElement> =
-        serde_json::from_str(&ks_json).map_err(|e| StorageError::Internal(e.to_string()))?;
-    let attr_defs: Vec<AttributeDefinition> =
-        serde_json::from_str(&ad_json).map_err(|e| StorageError::Internal(e.to_string()))?;
+    let base_sks = all_sort_key_info(&context.base_key_schema, &context.attribute_definitions);
+    let idx = &context.index;
+    let idx_table = index_table_name(&idx.index_id);
+    let idx_sks = all_sort_key_info(&idx.key_schema, &context.attribute_definitions);
 
-    let index_rows: Vec<(String, String, String, String, Option<i64>)> = sqlx::query_as(
-        "SELECT index_id, index_type, key_schema, projection, propagation_delay_ms \
-         FROM indexes WHERE table_id = ?",
-    )
-    .bind(table_id)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(|e| StorageError::Internal(e.to_string()))?;
-
-    let base_sks = all_sort_key_info(&base_key_schema, &attr_defs);
-
-    for (index_id, index_type, ks, proj, delay) in index_rows {
-        let idx = IndexMeta {
-            index_id,
-            index_type,
-            key_schema: serde_json::from_str(&ks)
-                .map_err(|e| StorageError::Internal(e.to_string()))?,
-            projection: serde_json::from_str(&proj)
-                .map_err(|e| StorageError::Internal(e.to_string()))?,
-            propagation_delay_ms: delay,
-        };
-        // Only async GSIs were deferred; sync ones were already applied at write.
-        if idx.index_type == "LSI" || effective_delay(&idx, system_default) == 0 {
-            continue;
-        }
-        let idx_table = index_table_name(&idx.index_id);
-        let idx_sks = all_sort_key_info(&idx.key_schema, &attr_defs);
-
-        if let Some(old) = old_item
-            && item_has_index_keys(old, &idx.key_schema)
-        {
-            delete_index_row_multi(tx, &idx_table, old, &base_key_schema, &base_sks)
-                .await
-                .or_else(|e| if is_no_such_table(&e) { Ok(()) } else { Err(e) })?;
-        }
-        if let Some(new) = new_item
-            && item_has_index_keys(new, &idx.key_schema)
-        {
-            let projected =
-                project_item_for_index(new, &idx.key_schema, &base_key_schema, &idx.projection);
-            insert_index_row_multi(
-                tx,
-                &idx_table,
-                new,
-                &projected,
-                &idx.key_schema,
-                &base_key_schema,
-                &idx_sks,
-                &base_sks,
-            )
+    if let Some(old) = old_item
+        && item_has_index_keys(old, &idx.key_schema)
+    {
+        delete_index_row_multi(tx, &idx_table, old, &context.base_key_schema, &base_sks)
             .await
             .or_else(|e| if is_no_such_table(&e) { Ok(()) } else { Err(e) })?;
-        }
+    }
+    if let Some(new) = new_item
+        && item_has_index_keys(new, &idx.key_schema)
+    {
+        let projected = project_item_for_index(
+            new,
+            &idx.key_schema,
+            &context.base_key_schema,
+            &idx.projection,
+        );
+        insert_index_row_multi(
+            tx,
+            &idx_table,
+            new,
+            &projected,
+            &idx.key_schema,
+            &context.base_key_schema,
+            &idx_sks,
+            &base_sks,
+        )
+        .await
+        .or_else(|e| if is_no_such_table(&e) { Ok(()) } else { Err(e) })?;
     }
     Ok(())
 }

@@ -40,7 +40,9 @@ mod transactions;
 mod tx_helpers;
 mod update_item;
 
-pub(crate) use index::{apply_pending_gsi, insert_index_row_multi, project_item_for_index};
+pub(crate) use index::{
+    GsiApplyContext, apply_claimed_row, insert_index_row_multi, project_item_for_index,
+};
 pub(crate) use tx_helpers::upsert_item_in_tx;
 
 /// Quoted SQL identifier for a virtual DynamoDB table's data table.

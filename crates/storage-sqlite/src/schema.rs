@@ -340,15 +340,26 @@ CREATE TABLE IF NOT EXISTS continuous_backups (
 -- Persistent queue for async GSI propagation. A row is inserted inside the
 -- base write transaction (zero crash window) and consumed by a background
 -- worker once `ready_at` has passed; survives process crash/restart.
+--
+-- One row per async index: each row is self-describing — `index_context`
+-- carries the base key schema, attribute definitions, and the single target
+-- index definition captured at enqueue, so the worker applies with zero
+-- catalog reads. `worker_partition` is a stable hash of the base table key;
+-- all updates to a given base item share a partition and `ready_at` is kept
+-- monotonically non-decreasing within it, so the worker (which drains in `id`
+-- order) preserves per-key FIFO even with randomized propagation jitter.
 CREATE TABLE IF NOT EXISTS gsi_pending (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     table_id TEXT NOT NULL,
+    worker_partition INTEGER NOT NULL,
     old_item TEXT,
     new_item TEXT,
+    index_context TEXT NOT NULL,
     ready_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 
-CREATE INDEX IF NOT EXISTS idx_gsi_pending_ready ON gsi_pending (ready_at);
+CREATE INDEX IF NOT EXISTS idx_gsi_pending_claim
+    ON gsi_pending (worker_partition, ready_at, id);
 
 -- Monotonic counters. Replaces PostgreSQL sequences. The stream counter is
 -- seeded to the current epoch in microseconds so sequence numbers are

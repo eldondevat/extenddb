@@ -15,9 +15,7 @@ use extenddb_core::validation;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::{TransactGetOp, TransactWriteOp};
 
-use super::index::{
-    IndexMeta, enqueue_gsi_pending, fetch_indexes_for_table, has_async_indexes, sync_indexes,
-};
+use super::index::{IndexMeta, enqueue_async_indexes, fetch_indexes_for_table, sync_indexes};
 use super::tx_helpers::{
     check_idempotency_token_in_tx, delete_item_in_tx, fetch_item_for_update, fetch_item_in_tx,
     upsert_item_in_tx, write_stream_record_in_tx,
@@ -149,18 +147,19 @@ impl SqliteEngine {
         let mut needs_notify = false;
         for (op, (old_item, new_item)) in ops.iter().zip(op_items.iter()) {
             let indexes = &table_indexes[op_table_name(op)];
-            if (old_item.is_some() || new_item.is_some())
-                && has_async_indexes(indexes, system_delay)
-            {
-                enqueue_gsi_pending(
+            if old_item.is_some() || new_item.is_some() {
+                let n = enqueue_async_indexes(
                     &mut tx,
-                    &op_key_info(op).table_id,
+                    op_key_info(op),
+                    indexes,
                     old_item.as_ref(),
                     new_item.as_ref(),
                     system_delay,
                 )
                 .await?;
-                needs_notify = true;
+                if n > 0 {
+                    needs_notify = true;
+                }
             }
         }
 

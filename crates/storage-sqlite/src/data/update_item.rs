@@ -14,7 +14,7 @@ use extenddb_core::validation;
 use extenddb_storage::StreamCapture;
 use extenddb_storage::error::StorageError;
 
-use super::index::{enqueue_gsi_pending, fetch_indexes_for_table, has_async_indexes, sync_indexes};
+use super::index::{enqueue_async_indexes, fetch_indexes_for_table, sync_indexes};
 use super::query::check_condition;
 use super::tx_helpers::{fetch_item_in_tx, upsert_item_in_tx, write_stream_record_in_tx};
 use crate::store::SqliteEngine;
@@ -76,17 +76,16 @@ impl SqliteEngine {
             )
             .await?;
         }
-        let enqueued = has_async_indexes(&indexes, system_delay);
-        if enqueued {
-            enqueue_gsi_pending(
-                &mut tx,
-                &key_info.table_id,
-                old.as_ref(),
-                Some(&item),
-                system_delay,
-            )
-            .await?;
-        }
+        let enqueued = enqueue_async_indexes(
+            &mut tx,
+            key_info,
+            &indexes,
+            old.as_ref(),
+            Some(&item),
+            system_delay,
+        )
+        .await?
+            > 0;
 
         if let Some(capture) = stream {
             write_stream_record_in_tx(&mut tx, key_info, capture, old.as_ref(), Some(&item))

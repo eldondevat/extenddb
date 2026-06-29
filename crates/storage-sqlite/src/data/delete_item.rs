@@ -8,7 +8,7 @@ use extenddb_core::types::{Item, TableKeyInfo};
 use extenddb_storage::StreamCapture;
 use extenddb_storage::error::StorageError;
 
-use super::index::{enqueue_gsi_pending, fetch_indexes_for_table, has_async_indexes, sync_indexes};
+use super::index::{enqueue_async_indexes, fetch_indexes_for_table, sync_indexes};
 use super::query::check_condition;
 use super::tx_helpers::{delete_item_in_tx, fetch_item_in_tx, write_stream_record_in_tx};
 use crate::store::SqliteEngine;
@@ -64,15 +64,17 @@ impl SqliteEngine {
                 )
                 .await?;
             }
-            if has_async_indexes(&indexes, system_delay) {
-                enqueue_gsi_pending(
-                    &mut tx,
-                    &key_info.table_id,
-                    old.as_ref(),
-                    None,
-                    system_delay,
-                )
-                .await?;
+            if enqueue_async_indexes(
+                &mut tx,
+                key_info,
+                &indexes,
+                old.as_ref(),
+                None,
+                system_delay,
+            )
+            .await?
+                > 0
+            {
                 enqueued = true;
             }
 
