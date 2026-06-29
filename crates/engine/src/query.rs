@@ -9,9 +9,7 @@ use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::PathElement;
-use extenddb_core::expression::{
-    ExpressionKind, ExpressionMaps, parse_key_condition, tokenize_for,
-};
+use extenddb_core::expression::{ExpressionKind, ExpressionMaps, Projection};
 use extenddb_core::types::{
     IndexType, KeyType, QueryInput, QueryOutput, Select, TableKeyInfo, extract_key, item_size_bytes,
 };
@@ -166,20 +164,7 @@ pub async fn handle_query(
     let (mut key_condition, legacy_kc_maps) = if let Some(kce_str) =
         input.key_condition_expression.as_deref()
     {
-        let parsed = tokenize_for(
-            kce_str,
-            ctx.limits.max_expression_tokens,
-            ExpressionKind::KeyCondition,
-        )
-        .and_then(|tokens| {
-            if ctx.limits.enforce_reserved_keywords {
-                extenddb_core::expression::validate_no_reserved_words(&tokens)?;
-            }
-            parse_key_condition(&tokens)
-        })
-        .map_err(|e| {
-            crate::expression_helpers::prefix_expression_error(e, ExpressionKind::KeyCondition)
-        })?;
+        let parsed = crate::expression_helpers::parse_key_condition_expr(kce_str, &ctx.limits)?;
         (parsed, None)
     } else if let Some(ref kc) = input.key_conditions {
         let key_schema_pairs: Vec<(String, bool)> = query_key_info
@@ -253,15 +238,15 @@ pub async fn handle_query(
 
     // Parse FilterExpression or desugar legacy QueryFilter
     let (filter, filter_maps) = if let Some(ref qf) = input.query_filter {
-        if !qf.is_empty() {
-            let cond_op = input.conditional_operator.unwrap_or_default();
-            let (expr, fmaps) = desugar_filter(qf, cond_op)?;
-            (Some(expr), Some(fmaps))
-        } else {
+        if qf.is_empty() {
             (
                 parse_optional_filter(input.filter_expression.as_deref(), &ctx.limits)?,
                 None,
             )
+        } else {
+            let cond_op = input.conditional_operator.unwrap_or_default();
+            let (expr, fmaps) = desugar_filter(qf, cond_op)?;
+            (Some(expr), Some(fmaps))
         }
     } else {
         (
@@ -302,6 +287,25 @@ pub async fn handle_query(
         )?)
     } else {
         None
+    };
+
+    // Compile once: resolves #names and rejects overlapping paths. Overlap
+    // rejection is scoped to a user-supplied ProjectionExpression.
+    let compiled_projection = match projection {
+        Some(ref paths) => {
+            let mut names = maps.names.clone();
+            for (k, v) in &extra_proj_names {
+                let stripped = k.strip_prefix('#').unwrap_or(k);
+                names.insert(stripped.to_owned(), v.clone());
+            }
+            let proj_maps = ExpressionMaps::new(names, HashMap::new());
+            Some(Projection::compile(
+                paths,
+                &proj_maps,
+                input.projection_expression.is_some(),
+            )?)
+        }
+        None => None,
     };
 
     // Validate unused expression attributes
@@ -432,7 +436,7 @@ pub async fn handle_query(
         &raw_items,
         enriched_storage_last_key,
         &filter,
-        &projection,
+        compiled_projection.as_ref(),
         &combined_maps,
         &lek_key_schema,
         input.select.as_ref(),

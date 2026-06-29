@@ -230,7 +230,7 @@ fn transact_op_table_name<'a>(op: &'a TransactWriteOp<'_>) -> &'a str {
     }
 }
 
-/// Extract the table_id from a transactional write operation.
+/// Extract the `table_id` from a transactional write operation.
 fn transact_op_table_id<'a>(op: &'a TransactWriteOp<'_>) -> &'a str {
     match op {
         TransactWriteOp::Put { key_info, .. }

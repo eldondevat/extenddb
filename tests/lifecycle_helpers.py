@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -94,19 +95,30 @@ def _pg_args():
 
 
 def _patch_config_port(config_path, port):
-    """Patch the generated config to use a specific port."""
+    """Patch the generated config to use a specific port.
+
+    Sets the HTTPS port whether the generated config ships it commented (the
+    default) or active, and without assuming a particular default value (the
+    default has changed across releases, e.g. 8000 -> 18443).
+    """
     with open(config_path) as f:
         content = f.read()
-    # Replace commented port line or add port after bind_addr
-    if "# port = 8000" in content:
-        content = content.replace("# port = 8000", f"port = {port}")
-    elif "port = " not in content:
-        content = content.replace(
+    # Replace the first server `port = N` line (commented or not) with our port.
+    new_content, n = re.subn(
+        r"(?m)^[ \t]*#?[ \t]*port[ \t]*=[ \t]*\d+.*$",
+        f"port = {port}",
+        content,
+        count=1,
+    )
+    if n == 0:
+        # No port line at all — add one right after bind_addr.
+        new_content = content.replace(
             'bind_addr = "127.0.0.1"',
             f'bind_addr = "127.0.0.1"\nport = {port}',
+            1,
         )
     with open(config_path, "w") as f:
-        f.write(content)
+        f.write(new_content)
 
 
 def _init_args(cli_env):
