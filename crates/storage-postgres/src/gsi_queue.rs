@@ -149,17 +149,22 @@ impl GsiQueue {
 
 /// Compute a jittered propagation delay (milliseconds) for a single enqueue.
 ///
-/// Mirrors the original in-memory queue, which slept a random
-/// `1..=delay_ms` per update to simulate DynamoDB's eventual-consistency
-/// jitter rather than a fixed delay. `delay_ms <= 1` is returned unchanged
-/// (nothing to randomize). Callers only enqueue async indexes, so `delay_ms`
+/// Restores the non-deterministic propagation the original in-memory queue had
+/// — a fixed `NOW() + delay` is perfectly predictable, which is not how
+/// DynamoDB's eventual consistency behaves — while keeping the configured delay
+/// a **meaningful lower bound**: the result is uniformly distributed in
+/// `[delay_ms / 2, delay_ms]`. (The original literally drew `1..=delay`, but
+/// jittering all the way to ~0 makes the configured delay almost meaningless
+/// and the behaviour impossible to assert on; clustering in the upper half
+/// models a propagation latency that varies but does not vanish.) `delay_ms <=
+/// 1` is returned unchanged. Callers only enqueue async indexes, so `delay_ms`
 /// is always `>= 1` here.
 fn jitter_delay_ms(delay_ms: u64) -> u64 {
     if delay_ms <= 1 {
         delay_ms
     } else {
         use rand::Rng;
-        rand::rng().random_range(1..=delay_ms)
+        rand::rng().random_range(delay_ms / 2 + 1..=delay_ms)
     }
 }
 
@@ -167,9 +172,9 @@ fn jitter_delay_ms(delay_ms: u64) -> u64 {
 /// transaction.
 ///
 /// `delay_ms` is the index's effective propagation delay; a per-enqueue jitter
-/// of `1..=delay_ms` is applied (see [`jitter_delay_ms`]) so propagation is not
-/// perfectly deterministic. `context` is the self-describing snapshot the worker
-/// uses to apply the update without a catalog read.
+/// is applied (see [`jitter_delay_ms`]) so propagation is not perfectly
+/// deterministic. `context` is the self-describing snapshot the worker uses to
+/// apply the update without a catalog read.
 ///
 /// `ready_at` is clamped to be **monotonically non-decreasing within the
 /// worker partition**: `GREATEST(NOW() + jitter, MAX(ready_at) in partition)`.

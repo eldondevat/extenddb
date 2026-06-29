@@ -227,9 +227,7 @@ impl PostgresEngine {
         // async index, each honoring its own propagation delay.
         let async_enqueued = enqueue_async_indexes(
             &mut tx,
-            &key_info.table_id,
-            &key_info.key_schema,
-            &key_info.attribute_definitions,
+            key_info,
             &indexes,
             pre_mutation_item.as_ref(),
             Some(&item),

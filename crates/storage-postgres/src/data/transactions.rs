@@ -178,9 +178,7 @@ impl PostgresEngine {
             // One row per async index, each honoring its own propagation delay.
             let n = enqueue_async_indexes(
                 &mut tx,
-                &key_info.table_id,
-                &key_info.key_schema,
-                &key_info.attribute_definitions,
+                key_info,
                 indexes,
                 old_item.as_ref(),
                 new_item.as_ref(),

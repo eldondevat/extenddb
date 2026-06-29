@@ -383,9 +383,12 @@ class TestGsiAsyncQueue:
 
         ddb.put_item(TableName=table, Item={"pk": {"S": "X"}, "gpk": {"S": "g0"}})
 
-        # The per-index 5s delay must defer propagation even though the system
-        # default is synchronous: the update is queued, not yet applied.
-        time.sleep(2.5)
+        # The per-index delay must defer propagation even though the system
+        # default is synchronous. With jitter the effective delay is in
+        # [delay/2, delay] = [2500ms, 5000ms], so at 1.5s the update is still
+        # queued, not yet applied. (With the bug — enqueue using the system
+        # default of 0 — it would have applied immediately.)
+        time.sleep(1.5)
         assert _gsi_count(ddb, table, "g0") == 0, (
             "per-index delay ignored — update applied at the system default"
         )

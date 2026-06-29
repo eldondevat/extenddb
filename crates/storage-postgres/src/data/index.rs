@@ -9,6 +9,7 @@
 
 use extenddb_core::types::{
     AttributeDefinition, Item, KeySchemaElement, Projection, ProjectionType, ScalarAttributeType,
+    TableKeyInfo,
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::SortKeyValue;
@@ -196,12 +197,9 @@ pub(crate) async fn sync_indexes(
 /// Returns the number of rows enqueued, so callers can skip waking the workers
 /// when nothing was queued. Must be called inside the base write's transaction
 /// so the pending rows commit atomically with the item mutation.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn enqueue_async_indexes(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    table_id: &str,
-    base_key_schema: &[KeySchemaElement],
-    attr_defs: &[AttributeDefinition],
+    key_info: &TableKeyInfo,
     indexes: &[IndexMeta],
     old_item: Option<&Item>,
     new_item: Option<&Item>,
@@ -217,15 +215,15 @@ pub(crate) async fn enqueue_async_indexes(
             continue; // Synchronous GSI — handled in-transaction by sync_indexes.
         }
         let context = GsiApplyContext {
-            base_key_schema: base_key_schema.to_vec(),
-            attribute_definitions: attr_defs.to_vec(),
+            base_key_schema: key_info.key_schema.clone(),
+            attribute_definitions: key_info.attribute_definitions.clone(),
             index: GsiIndexDef {
                 index_id: idx.index_id.clone(),
                 key_schema: idx.key_schema.clone(),
                 projection: idx.projection.clone(),
             },
         };
-        enqueue_gsi_pending(tx, table_id, old_item, new_item, delay, &context).await?;
+        enqueue_gsi_pending(tx, &key_info.table_id, old_item, new_item, delay, &context).await?;
         enqueued += 1;
     }
     Ok(enqueued)
