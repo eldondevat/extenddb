@@ -82,6 +82,85 @@ class TestCliLifecycle:
         assert "001_data_schema.sql" in tracked, tracked
         assert "002_gsi_pending.sql" in tracked, tracked
 
+    def test_migrate_applies_pending_data_migration(self, cli_env):
+        """`extenddb migrate` applies a pending *data* migration on an existing
+        deployment — not just catalog migrations.
+
+        Regression: data migrations live in the data database's own
+        `schema_history`, independent of the catalog version. `migrate`
+        previously only ran catalog migrations and returned "up to date" when
+        the catalog version matched, so a release that only added a data
+        migration (e.g. `002_gsi_pending.sql`) was never applied on upgrade —
+        the `gsi_pending` table was missing and every async-GSI write failed.
+
+        Simulates a pre-002 deployment by dropping `gsi_pending` and its
+        ledger row, then asserts `migrate` re-applies it (and refuses without
+        `--yes`).
+        """
+        import psycopg2
+
+        result = _run_extenddb(
+            "init", *_init_args(cli_env),
+            config=cli_env["config_path"],
+            env_override={"EXTENDDB_ADMIN_PASSWORD": "TestPass1!"},
+        )
+        assert result.returncode == 0
+
+        data_db = cli_env["db_name"][: -len("_catalog")]
+
+        def _data_conn():
+            return psycopg2.connect(PG_ADMIN_CONN + "/" + data_db)
+
+        # Simulate a deployment created before 002 existed.
+        conn = _data_conn()
+        try:
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                cur.execute("DROP TABLE IF EXISTS gsi_pending")
+                cur.execute(
+                    "DELETE FROM schema_history WHERE filename = '002_gsi_pending.sql'"
+                )
+                cur.execute("SELECT to_regclass('public.gsi_pending') IS NOT NULL")
+                assert cur.fetchone()[0] is False
+        finally:
+            conn.close()
+
+        # Without --yes, migrate must refuse while a data migration is pending.
+        refused = _run_extenddb(
+            "migrate", *_pg_args(),
+            config=cli_env["config_path"],
+            check=False,
+        )
+        assert refused.returncode != 0, refused.stdout + refused.stderr
+
+        # With --yes, migrate applies the pending data migration.
+        applied = _run_extenddb(
+            "migrate", "--yes", *_pg_args(),
+            config=cli_env["config_path"],
+            check=False,
+        )
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+
+        conn = _data_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT to_regclass('public.gsi_pending') IS NOT NULL")
+                assert cur.fetchone()[0] is True
+                cur.execute(
+                    "SELECT EXISTS(SELECT 1 FROM schema_history "
+                    "WHERE filename = '002_gsi_pending.sql')"
+                )
+                assert cur.fetchone()[0] is True
+                # The 002 schema must carry the per-index queue columns.
+                cur.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'gsi_pending'"
+                )
+                cols = {row[0] for row in cur.fetchall()}
+                assert {"worker_partition", "ready_at", "index_context"} <= cols, cols
+        finally:
+            conn.close()
+
     def test_init_serve_status_stop(self, cli_env):
         """Full lifecycle: init → serve → status → stop."""
         # Init

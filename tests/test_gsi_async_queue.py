@@ -349,3 +349,66 @@ class TestGsiAsyncQueue:
 
         # Server is still healthy (not wedged on a poison row).
         assert _wait_for_server(cli_env["port"], timeout=5)
+
+    def test_per_index_delay_overrides_system_default(self, cli_env):
+        """A GSI's own propagation delay is honored, not the system default.
+
+        Regression: the enqueue path passed the *system* default delay to every
+        pending row, so a per-index ``propagation_delay_ms`` override was
+        silently ignored (all async GSIs shared one delay). Here the system
+        default is 0 (synchronous); a GSI given its own 5s delay must still
+        defer — proving the per-index delay reaches the queue. With the bug the
+        write would propagate immediately at the system default.
+        """
+        import psycopg2
+
+        ddb = _init_serve(cli_env, 0)  # system default: synchronous
+        table = _create_gsi_table(ddb)
+
+        # Give gsi1 its own non-zero propagation delay in the catalog.
+        conn = psycopg2.connect(PG_ADMIN_CONN + "/" + cli_env["db_name"])
+        conn.autocommit = True
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE indexes SET propagation_delay_ms = 5000 "
+                    "FROM tables "
+                    "WHERE indexes.table_id = tables.table_id "
+                    "AND tables.table_name = %s AND indexes.index_name = 'gsi1'",
+                    (table,),
+                )
+                assert cur.rowcount == 1, "failed to set per-index delay"
+        finally:
+            conn.close()
+
+        ddb.put_item(TableName=table, Item={"pk": {"S": "X"}, "gpk": {"S": "g0"}})
+
+        # The per-index 5s delay must defer propagation even though the system
+        # default is synchronous: the update is queued, not yet applied.
+        time.sleep(2.5)
+        assert _gsi_count(ddb, table, "g0") == 0, (
+            "per-index delay ignored — update applied at the system default"
+        )
+        assert _gsi_pending_count(cli_env) == 1, (
+            "update was not queued under the per-index delay"
+        )
+
+    def test_pending_rows_cleared_on_table_delete(self, cli_env):
+        """Deleting a table removes its still-pending ``gsi_pending`` rows in the
+        same transaction that drops the tables, so workers never have to
+        claim-and-skip orphaned rows after the index tables are gone."""
+        ddb = _init_serve(cli_env, 5000)  # long delay: rows stay pending
+        table = _create_gsi_table(ddb)
+
+        for i in range(4):
+            ddb.put_item(
+                TableName=table, Item={"pk": {"S": f"pk{i}"}, "gpk": {"S": f"g{i}"}}
+            )
+        assert _gsi_pending_count(cli_env) == 4, "writes were not queued"
+
+        ddb.delete_table(TableName=table)
+        ddb.get_waiter("table_not_exists").wait(TableName=table)
+
+        assert _gsi_pending_count(cli_env) == 0, (
+            "pending GSI rows were left behind after the table was deleted"
+        )

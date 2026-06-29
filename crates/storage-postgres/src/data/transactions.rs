@@ -13,15 +13,12 @@ use extenddb_core::validation;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::{TransactGetOp, TransactWriteOp};
 
-use super::index::{
-    IndexMeta, async_index_context, fetch_indexes_for_table, has_async_indexes, sync_indexes,
-};
+use super::index::{IndexMeta, enqueue_async_indexes, fetch_indexes_for_table, sync_indexes};
 use super::tx_helpers::{
     check_idempotency_token_in_tx, delete_item_in_tx, fetch_item_for_update, fetch_item_in_tx,
     upsert_item_in_tx, write_stream_record_in_tx,
 };
 use crate::PostgresEngine;
-use crate::gsi_queue::enqueue_gsi_pending;
 
 impl PostgresEngine {
     /// Implementation of `DataEngine::transact_get_items`.
@@ -167,36 +164,32 @@ impl PostgresEngine {
         // Persist async GSI work inside the transaction.
         let mut needs_notify = false;
         for (op, (old_item, new_item)) in ops.iter().zip(op_items.iter()) {
-            let indexes = &table_indexes[transact_op_table_name(op)];
-            if !has_async_indexes(indexes, sys_delay) {
+            // ConditionCheck (and any op that touched no item) — no index changes.
+            if old_item.is_none() && new_item.is_none() {
                 continue;
             }
+            let indexes = &table_indexes[transact_op_table_name(op)];
             let key_info = match op {
                 TransactWriteOp::Put { key_info, .. }
                 | TransactWriteOp::Delete { key_info, .. }
                 | TransactWriteOp::Update { key_info, .. }
                 | TransactWriteOp::ConditionCheck { key_info, .. } => key_info,
             };
-            // ConditionCheck — no index changes.
-            if old_item.is_none() && new_item.is_none() {
-                continue;
-            }
-            let gsi_ctx = async_index_context(
+            // One row per async index, each honoring its own propagation delay.
+            let n = enqueue_async_indexes(
+                &mut tx,
+                &key_info.table_id,
                 &key_info.key_schema,
                 &key_info.attribute_definitions,
                 indexes,
-                sys_delay,
-            );
-            enqueue_gsi_pending(
-                &mut tx,
-                &key_info.table_id,
                 old_item.as_ref(),
                 new_item.as_ref(),
                 sys_delay,
-                &gsi_ctx,
             )
             .await?;
-            needs_notify = true;
+            if n > 0 {
+                needs_notify = true;
+            }
         }
 
         tx.commit()

@@ -9,12 +9,11 @@ use extenddb_storage::StreamCapture;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{composite_pk_to_text, parse_sk, pk_to_text, sk_column, sk_info};
 
-use super::index::{async_index_context, fetch_indexes_for_table, has_async_indexes, sync_indexes};
+use super::index::{enqueue_async_indexes, fetch_indexes_for_table, sync_indexes};
 use super::query::check_condition;
 use super::tx_helpers::write_stream_record_in_tx;
 use super::{data_table_name, json_to_item};
 use crate::PostgresEngine;
-use crate::gsi_queue::enqueue_gsi_pending;
 
 impl PostgresEngine {
     /// Implementation of `DataEngine::put_item`.
@@ -146,30 +145,27 @@ impl PostgresEngine {
                     )
                     .await?;
                 }
-                // Persist async GSI work inside the same transaction.
-                if has_async_indexes(&indexes, sys_delay) {
-                    let gsi_ctx = async_index_context(
-                        &key_info.key_schema,
-                        &key_info.attribute_definitions,
-                        &indexes,
-                        sys_delay,
-                    );
-                    enqueue_gsi_pending(
-                        &mut tx,
-                        &key_info.table_id,
-                        old_item_for_idx.as_ref(),
-                        Some(&item),
-                        sys_delay,
-                        &gsi_ctx,
-                    )
-                    .await?;
-                }
+                // Persist async GSI work inside the same transaction — one row
+                // per async index, each honoring its own propagation delay.
+                let async_enqueued = enqueue_async_indexes(
+                    &mut tx,
+                    &key_info.table_id,
+                    &key_info.key_schema,
+                    &key_info.attribute_definitions,
+                    &indexes,
+                    old_item_for_idx.as_ref(),
+                    Some(&item),
+                    sys_delay,
+                )
+                .await?;
 
                 tx.commit()
                     .await
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-                if let Some(ref q) = self.gsi_queue {
+                if async_enqueued > 0
+                    && let Some(ref q) = self.gsi_queue
+                {
                     q.notify_workers();
                 }
 
@@ -295,30 +291,27 @@ impl PostgresEngine {
                     )
                     .await?;
                 }
-                // Persist async GSI work inside the same transaction.
-                if has_async_indexes(&indexes, sys_delay) {
-                    let gsi_ctx = async_index_context(
-                        &key_info.key_schema,
-                        &key_info.attribute_definitions,
-                        &indexes,
-                        sys_delay,
-                    );
-                    enqueue_gsi_pending(
-                        &mut tx,
-                        &key_info.table_id,
-                        old_item_for_idx.as_ref(),
-                        Some(&item),
-                        sys_delay,
-                        &gsi_ctx,
-                    )
-                    .await?;
-                }
+                // Persist async GSI work inside the same transaction — one row
+                // per async index, each honoring its own propagation delay.
+                let async_enqueued = enqueue_async_indexes(
+                    &mut tx,
+                    &key_info.table_id,
+                    &key_info.key_schema,
+                    &key_info.attribute_definitions,
+                    &indexes,
+                    old_item_for_idx.as_ref(),
+                    Some(&item),
+                    sys_delay,
+                )
+                .await?;
 
                 tx.commit()
                     .await
                     .map_err(|e| StorageError::Internal(e.to_string()))?;
 
-                if let Some(ref q) = self.gsi_queue {
+                if async_enqueued > 0
+                    && let Some(ref q) = self.gsi_queue
+                {
                     q.notify_workers();
                 }
 

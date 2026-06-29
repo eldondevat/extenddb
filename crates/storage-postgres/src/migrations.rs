@@ -106,6 +106,33 @@ pub(crate) async fn table_exists(pool: &PgPool, name: &str) -> OpResult<bool> {
     Ok(exists)
 }
 
+/// Filenames of [`DATA_MIGRATIONS`] not yet applied to this data database.
+///
+/// Mirrors the apply logic in [`run_data_migrations`] without executing
+/// anything, so callers (e.g. `extenddb migrate`) can report and gate on
+/// pending work. A pre-tracking baseline (`001_data_schema.sql` whose tables
+/// already exist but isn't recorded) is treated as already applied: it will be
+/// adopted — recorded without re-running — not applied, so it is not reported
+/// as pending.
+pub(crate) async fn pending_data_migrations(pool: &PgPool) -> OpResult<Vec<String>> {
+    let has_history = table_exists(pool, "schema_history").await?;
+    // Pre-tracking deployment: 001 ran under an earlier version (its tables
+    // exist) but was never recorded. It is adopted, not re-run.
+    let adopts_baseline = !has_history && table_exists(pool, "stream_shards").await?;
+
+    let mut pending = Vec::new();
+    for (filename, _sql) in DATA_MIGRATIONS {
+        if is_migration_applied(pool, filename).await? {
+            continue;
+        }
+        if *filename == "001_data_schema.sql" && adopts_baseline {
+            continue;
+        }
+        pending.push((*filename).to_owned());
+    }
+    Ok(pending)
+}
+
 /// Check if a migration has already been applied.
 async fn is_migration_applied(pool: &PgPool, filename: &str) -> OpResult<bool> {
     if table_exists(pool, "schema_history").await? {

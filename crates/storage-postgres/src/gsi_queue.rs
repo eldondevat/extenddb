@@ -93,11 +93,18 @@ pub(crate) struct GsiIndexDef {
 
 /// Everything a worker needs to apply a pending GSI update without touching the
 /// catalog. Serialized into the `gsi_pending.index_context` column at enqueue.
+///
+/// Each `gsi_pending` row targets exactly **one** index. A base write that
+/// touches several async GSIs enqueues one row per index, so each index keeps
+/// its own propagation delay (encoded in the row's `ready_at`) and propagates
+/// independently — mirroring the per-index queue items of the original
+/// in-memory design. Rows for the same base item share a `worker_partition`
+/// and are applied in `id` order, preserving per-key FIFO.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct GsiApplyContext {
     pub(crate) base_key_schema: Vec<KeySchemaElement>,
     pub(crate) attribute_definitions: Vec<AttributeDefinition>,
-    pub(crate) indexes: Vec<GsiIndexDef>,
+    pub(crate) index: GsiIndexDef,
 }
 
 /// A row claimed from `gsi_pending`:
@@ -140,11 +147,40 @@ impl GsiQueue {
     }
 }
 
-/// Insert a pending GSI update within an existing transaction.
+/// Compute a jittered propagation delay (milliseconds) for a single enqueue.
 ///
-/// `delay_ms` is the effective propagation delay — the row becomes eligible for
-/// processing after `NOW() + delay_ms`. `context` is the self-describing
-/// snapshot the worker uses to apply the update without a catalog read.
+/// Mirrors the original in-memory queue, which slept a random
+/// `1..=delay_ms` per update to simulate DynamoDB's eventual-consistency
+/// jitter rather than a fixed delay. `delay_ms <= 1` is returned unchanged
+/// (nothing to randomize). Callers only enqueue async indexes, so `delay_ms`
+/// is always `>= 1` here.
+fn jitter_delay_ms(delay_ms: u64) -> u64 {
+    if delay_ms <= 1 {
+        delay_ms
+    } else {
+        use rand::Rng;
+        rand::rng().random_range(1..=delay_ms)
+    }
+}
+
+/// Insert a pending GSI update for a **single** index within an existing
+/// transaction.
+///
+/// `delay_ms` is the index's effective propagation delay; a per-enqueue jitter
+/// of `1..=delay_ms` is applied (see [`jitter_delay_ms`]) so propagation is not
+/// perfectly deterministic. `context` is the self-describing snapshot the worker
+/// uses to apply the update without a catalog read.
+///
+/// `ready_at` is clamped to be **monotonically non-decreasing within the
+/// worker partition**: `GREATEST(NOW() + jitter, MAX(ready_at) in partition)`.
+/// The worker drains its partition in `id` order but only sees rows whose
+/// `ready_at` has elapsed, so without this clamp a later write that drew a
+/// smaller jitter could become eligible first and be applied before an earlier
+/// write — leaving the index reflecting a stale value. The clamp guarantees a
+/// row's `ready_at` never precedes that of a lower-`id` row in the same
+/// partition, preserving per-key FIFO convergence while still adding jitter.
+/// This matches the original design, where a partition's single consumer slept
+/// sequentially and so could never reorder updates.
 pub(crate) async fn enqueue_gsi_pending(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     table_id: &str,
@@ -172,11 +208,17 @@ pub(crate) async fn enqueue_gsi_pending(
         None => 0,
     };
 
-    let delay_interval = delay_ms as f64 / 1000.0;
+    let delay_interval = jitter_delay_ms(delay_ms) as f64 / 1000.0;
     sqlx::query(
         "INSERT INTO gsi_pending \
          (table_id, worker_partition, old_item, new_item, index_context, ready_at) \
-         VALUES ($1, $2, $3, $4, $5, NOW() + make_interval(secs => $6))",
+         VALUES ($1, $2, $3, $4, $5, GREATEST( \
+             NOW() + make_interval(secs => $6), \
+             COALESCE( \
+                 (SELECT MAX(ready_at) FROM gsi_pending WHERE worker_partition = $2), \
+                 NOW() \
+             ) \
+         ))",
     )
     .bind(table_id)
     .bind(worker_partition)
@@ -307,11 +349,11 @@ async fn process_batch(worker_id: u64, q: &GsiQueue) -> Result<usize, StorageErr
     Ok(processed)
 }
 
-/// Apply the GSI updates for one claimed row, within the caller's transaction.
+/// Apply the GSI update for one claimed row, within the caller's transaction.
 ///
-/// Each index's writes are wrapped in a `SAVEPOINT`: if the target index table
-/// has been dropped (table deleted; SQLSTATE 42P01), that index is skipped and
-/// the row is still consumed. Any other error propagates, rolling back the
+/// The row's single target index is applied under a `SAVEPOINT`: if the index
+/// table has been dropped (table deleted; SQLSTATE 42P01) the index is skipped
+/// and the row is still consumed. Any other error propagates, rolling back the
 /// whole transaction so the row is retried.
 #[allow(clippy::too_many_arguments)]
 async fn apply_claimed_row(
@@ -334,43 +376,44 @@ async fn apply_claimed_row(
     let context: GsiApplyContext =
         serde_json::from_value(ctx_json).map_err(|e| StorageError::Internal(e.to_string()))?;
 
-    for (i, idx) in context.indexes.iter().enumerate() {
-        let savepoint = format!("gsi_idx_{i}");
-        sqlx::query(&format!("SAVEPOINT {savepoint}"))
-            .execute(&mut **tx)
-            .await
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
-
-        match apply_index(
-            tx,
-            idx,
-            old_item.as_ref(),
-            new_item.as_ref(),
-            &context.base_key_schema,
-            &context.attribute_definitions,
-        )
+    // One index per row. Guard the apply with a savepoint so a dropped-index
+    // race (42P01) can be recovered and the row still consumed; aborting the
+    // subtransaction otherwise poisons the outer transaction and blocks the
+    // subsequent DELETE.
+    sqlx::query("SAVEPOINT gsi_apply")
+        .execute(&mut **tx)
         .await
-        {
-            Ok(()) => {
-                sqlx::query(&format!("RELEASE SAVEPOINT {savepoint}"))
-                    .execute(&mut **tx)
-                    .await
-                    .map_err(|e| StorageError::Internal(e.to_string()))?;
-            }
-            Err(e) if is_undefined_table(&e) => {
-                // Index table dropped (table deleted) — recover the aborted
-                // subtransaction and skip this index; the row is still consumed.
-                sqlx::query(&format!("ROLLBACK TO SAVEPOINT {savepoint}"))
-                    .execute(&mut **tx)
-                    .await
-                    .map_err(|e| StorageError::Internal(e.to_string()))?;
-                tracing::debug!(
-                    "GSI worker {worker_id}: index {} gone, skipping id={id} table={table_id}",
-                    idx.index_id
-                );
-            }
-            Err(e) => return Err(e),
+        .map_err(|e| StorageError::Internal(e.to_string()))?;
+
+    match apply_index(
+        tx,
+        &context.index,
+        old_item.as_ref(),
+        new_item.as_ref(),
+        &context.base_key_schema,
+        &context.attribute_definitions,
+    )
+    .await
+    {
+        Ok(()) => {
+            sqlx::query("RELEASE SAVEPOINT gsi_apply")
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
         }
+        Err(e) if is_undefined_table(&e) => {
+            // Index table dropped (table deleted) — recover the aborted
+            // subtransaction and skip; the row is still consumed.
+            sqlx::query("ROLLBACK TO SAVEPOINT gsi_apply")
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
+            tracing::debug!(
+                "GSI worker {worker_id}: index {} gone, skipping id={id} table={table_id}",
+                context.index.index_id
+            );
+        }
+        Err(e) => return Err(e),
     }
 
     tracing::trace!("GSI worker {worker_id}: applied id={id} table={table_id}");

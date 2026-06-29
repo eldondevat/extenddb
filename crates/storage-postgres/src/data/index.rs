@@ -15,7 +15,7 @@ use extenddb_storage::util::SortKeyValue;
 use extenddb_storage::util::{composite_pk_to_text, parse_sk, sk_column, sk_column_n};
 
 use super::{all_sort_key_info, index_table_name};
-use crate::gsi_queue::{GsiApplyContext, GsiIndexDef};
+use crate::gsi_queue::{GsiApplyContext, GsiIndexDef, enqueue_gsi_pending};
 
 /// Map a `sqlx` error to `StorageError`, preserving the SQLSTATE code in the
 /// message. The async GSI worker keys off the code (e.g. `42P01`,
@@ -182,42 +182,53 @@ pub(crate) async fn sync_indexes(
     Ok(())
 }
 
-/// Check whether any indexes require async propagation.
+/// Enqueue async GSI propagation for a write, **one `gsi_pending` row per
+/// async index**.
 ///
-/// Returns `true` if at least one GSI has a non-zero effective delay,
-/// meaning the write should insert a row into `gsi_pending`.
-pub(crate) fn has_async_indexes(indexes: &[IndexMeta], system_default_delay: u64) -> bool {
-    indexes
-        .iter()
-        .any(|idx| idx.index_type != "LSI" && effective_delay(idx, system_default_delay) != 0)
-}
-
-/// Build the self-describing apply context for a write's async GSIs.
+/// For every GSI (LSIs are always synchronous) whose effective propagation
+/// delay is non-zero, a self-describing row is inserted carrying that single
+/// index's definition and its own effective delay (see [`enqueue_gsi_pending`],
+/// which applies per-index jitter and the partition-monotonic `ready_at`
+/// clamp). Splitting per index — rather than bundling every index into one row
+/// with one `ready_at` — is what lets each GSI honor its own
+/// `propagation_delay_ms` and propagate independently.
 ///
-/// Captures the base key schema, attribute definitions, and the definition of
-/// each GSI that propagates asynchronously, so the queue worker can apply the
-/// update without reading the catalog. Call only when [`has_async_indexes`]
-/// returned `true`; the returned context then has at least one index.
-pub(crate) fn async_index_context(
+/// Returns the number of rows enqueued, so callers can skip waking the workers
+/// when nothing was queued. Must be called inside the base write's transaction
+/// so the pending rows commit atomically with the item mutation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn enqueue_async_indexes(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    table_id: &str,
     base_key_schema: &[KeySchemaElement],
     attr_defs: &[AttributeDefinition],
     indexes: &[IndexMeta],
+    old_item: Option<&Item>,
+    new_item: Option<&Item>,
     system_default_delay: u64,
-) -> GsiApplyContext {
-    let index_defs = indexes
-        .iter()
-        .filter(|idx| idx.index_type != "LSI" && effective_delay(idx, system_default_delay) != 0)
-        .map(|idx| GsiIndexDef {
-            index_id: idx.index_id.clone(),
-            key_schema: idx.key_schema.clone(),
-            projection: idx.projection.clone(),
-        })
-        .collect();
-    GsiApplyContext {
-        base_key_schema: base_key_schema.to_vec(),
-        attribute_definitions: attr_defs.to_vec(),
-        indexes: index_defs,
+) -> Result<usize, StorageError> {
+    let mut enqueued = 0usize;
+    for idx in indexes {
+        if idx.index_type == "LSI" {
+            continue; // LSIs are always synchronous.
+        }
+        let delay = effective_delay(idx, system_default_delay);
+        if delay == 0 {
+            continue; // Synchronous GSI — handled in-transaction by sync_indexes.
+        }
+        let context = GsiApplyContext {
+            base_key_schema: base_key_schema.to_vec(),
+            attribute_definitions: attr_defs.to_vec(),
+            index: GsiIndexDef {
+                index_id: idx.index_id.clone(),
+                key_schema: idx.key_schema.clone(),
+                projection: idx.projection.clone(),
+            },
+        };
+        enqueue_gsi_pending(tx, table_id, old_item, new_item, delay, &context).await?;
+        enqueued += 1;
     }
+    Ok(enqueued)
 }
 
 /// Delete a row from an index table using base table key columns.
