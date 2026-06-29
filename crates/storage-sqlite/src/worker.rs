@@ -90,6 +90,12 @@ impl SqliteEngine {
                 Self::drop_index_data_table(&mut tx, idx_id).await?;
             }
             Self::drop_data_table(&mut tx, table_id).await?;
+            // Remove orphaned pending GSI rows in the same drop transaction.
+            sqlx::query("DELETE FROM gsi_pending WHERE table_id = ?")
+                .bind(table_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
 
             transitions.push((name.clone(), "DELETING → deleted"));
         }

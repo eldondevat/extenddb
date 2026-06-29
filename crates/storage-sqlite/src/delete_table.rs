@@ -80,6 +80,14 @@ impl SqliteEngine {
                 Self::drop_index_data_table(&mut tx, idx_id).await?;
             }
             Self::drop_data_table(&mut tx, &table_id).await?;
+            // Drop any still-pending GSI propagation rows for this table in the
+            // same transaction that drops the tables, so the worker doesn't
+            // waste a claim→deserialize→skip cycle on now-orphaned rows.
+            sqlx::query("DELETE FROM gsi_pending WHERE table_id = ?")
+                .bind(&table_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
             tx.commit()
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
