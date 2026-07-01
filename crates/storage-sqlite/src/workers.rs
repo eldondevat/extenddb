@@ -332,8 +332,10 @@ pub(crate) async fn gsi_propagation_worker(
     notify: Arc<tokio::sync::Notify>,
 ) {
     // Defensive cap on idle sleep so a missed notification can never strand a
-    // pending row indefinitely.
-    const MAX_SLEEP: Duration = Duration::from_secs(30);
+    // pending row indefinitely. Matches the PostgreSQL persistent-queue worker's
+    // 1s backstop (PR #128) so recovery from a missed wake is identical across
+    // backends; the worker is otherwise notify-driven and sleeps to MIN(ready_at).
+    const MAX_SLEEP: Duration = Duration::from_secs(1);
     // Backoff after an error so a poison row cannot hot-loop the worker.
     const ERROR_BACKOFF: Duration = Duration::from_secs(1);
     loop {
