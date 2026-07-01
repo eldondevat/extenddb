@@ -21,14 +21,17 @@
 //! 3. add a feature-gated `link()` call below.
 
 // Developer mode relaxes the security posture (plain HTTP on loopback, open
-// authorization). It is a dev/CI-only profile and must never be compiled into a
-// binary that also contains a production backend. Postgres is the production
-// backend, so the combination is rejected at compile time — there is no runtime
-// path by which a Postgres deployment can serve in dev mode.
-#[cfg(all(feature = "dev-mode", feature = "postgres"))]
+// authorization). It is a dev/CI-only profile and must be built only with a
+// dev/CI-suitable backend. Rather than denying each production backend by name
+// (every backend is a production backend unless proven otherwise, so a deny-list
+// would have to grow with each new one), require a known dev backend: dev-mode
+// compiles only when `sqlite` is enabled. `sqlite-memory` enables `sqlite`, so it
+// is covered too; postgres — or any future production backend — fails the build,
+// so there is no path by which a production deployment can serve in dev mode.
+#[cfg(all(feature = "dev-mode", not(feature = "sqlite")))]
 compile_error!(
-    "the `dev-mode` feature must not be combined with the `postgres` backend; \
-     dev mode is only for dev/CI backends such as `sqlite` (build with \
+    "the `dev-mode` feature requires a dev/CI backend such as `sqlite`; it must \
+     not be built with a production backend like `postgres` (build with \
      `--no-default-features --features sqlite-memory,dev-mode`)"
 );
 
