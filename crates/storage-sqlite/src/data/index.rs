@@ -80,6 +80,7 @@ pub(crate) struct GsiApplyContext {
 /// Metadata for a single index, used on the write path and by the GSI worker.
 pub(crate) struct IndexMeta {
     pub(super) index_id: String,
+    pub(super) index_name: String,
     pub(super) index_type: String,
     pub(super) key_schema: Vec<KeySchemaElement>,
     pub(super) projection: Projection,
@@ -93,8 +94,8 @@ pub(crate) async fn fetch_indexes_for_table(
     table_id: &str,
     pool: &sqlx::SqlitePool,
 ) -> Result<Vec<IndexMeta>, StorageError> {
-    let rows: Vec<(String, String, String, String, Option<i64>)> = sqlx::query_as(
-        "SELECT index_id, index_type, key_schema, projection, propagation_delay_ms \
+    let rows: Vec<(String, String, String, String, String, Option<i64>)> = sqlx::query_as(
+        "SELECT index_id, index_name, index_type, key_schema, projection, propagation_delay_ms \
          FROM indexes WHERE table_id = ?",
     )
     .bind(table_id)
@@ -103,9 +104,10 @@ pub(crate) async fn fetch_indexes_for_table(
     .map_err(|e| StorageError::Internal(e.to_string()))?;
 
     rows.into_iter()
-        .map(|(index_id, index_type, ks, proj, delay)| {
+        .map(|(index_id, index_name, index_type, ks, proj, delay)| {
             Ok(IndexMeta {
                 index_id,
+                index_name,
                 index_type,
                 key_schema: serde_json::from_str(&ks)
                     .map_err(|e| StorageError::Internal(e.to_string()))?,
