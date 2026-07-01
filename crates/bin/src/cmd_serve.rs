@@ -41,9 +41,6 @@ pub struct ServeArgs {
     foreground: bool,
 }
 
-/// Bind the listening socket, daemonize, then start the tokio runtime.
-/// Binding before forking ensures port conflicts are reported to stderr
-/// before the parent process exits (D-4).
 /// Seed (or refresh) the developer-mode credential and return its access key id.
 ///
 /// Dev mode verifies SigV4 exactly like production, so the server must know the
@@ -114,6 +111,9 @@ async fn seed_dev_credential(
     Ok(access_key_id)
 }
 
+/// Bind the listening socket, daemonize, then start the tokio runtime.
+/// Binding before forking ensures port conflicts are reported to stderr
+/// before the parent process exits (D-4).
 pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
     // P50: Check config file permissions before loading. The config file may
     // contain the encryption key (via `extenddb init`). Reject if more permissive
