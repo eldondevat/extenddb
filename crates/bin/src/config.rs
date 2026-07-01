@@ -347,6 +347,17 @@ fn default_log_format() -> String {
 ///
 /// Returns an error if the config file exists but is malformed, or if
 /// environment variable values cannot be deserialized.
+/// Effective TLS state for a loaded config.
+///
+/// A `dev-mode` build always serves plain HTTP on loopback regardless of the
+/// configured `server.tls.enabled` (which defaults to `true`). This is the
+/// single source of truth so the server (`cmd_serve`) and the `manage` client
+/// agree on the scheme; reading `config.server.tls.enabled` directly is a bug
+/// in dev-mode builds.
+pub fn is_tls_enabled(config: &AppConfig) -> bool {
+    config.server.tls.enabled && !cfg!(feature = "dev-mode")
+}
+
 pub fn load(config_path: &str) -> anyhow::Result<AppConfig> {
     let config = config::Config::builder()
         .add_source(config::File::with_name(config_path).required(false))

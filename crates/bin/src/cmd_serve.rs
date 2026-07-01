@@ -547,7 +547,7 @@ async fn serve_inner(
     // P120e: Create metrics collector early so workers can record health.
     let metrics = Arc::new(extenddb_core::metrics::MetricsCollector::new());
 
-    let tls_enabled = app_config.server.tls.enabled && !cfg!(feature = "dev-mode");
+    let tls_enabled = config::is_tls_enabled(&app_config);
 
     // P53: Resolve import and export path lists. Supports both the new
     // [import]/[export] sections and the deprecated import_export_root.
