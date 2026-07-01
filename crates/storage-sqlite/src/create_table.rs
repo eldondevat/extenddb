@@ -89,7 +89,7 @@ impl SqliteEngine {
 
         let mut tx = self
             .pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
@@ -226,7 +226,7 @@ impl SqliteEngine {
         let data_result = async {
             let mut data_tx = self
                 .pool
-                .begin()
+                .begin_with("BEGIN IMMEDIATE")
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
             Self::create_data_table(

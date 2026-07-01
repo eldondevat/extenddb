@@ -78,7 +78,7 @@ impl BackupEngine for SqliteEngine {
             let _writer = self.write_lock.lock().await;
             let mut tx = self
                 .pool
-                .begin()
+                .begin_with("BEGIN IMMEDIATE")
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
 
@@ -346,7 +346,7 @@ impl BackupEngine for SqliteEngine {
             let _writer = self.write_lock.lock().await;
             let mut tx = self
                 .pool
-                .begin()
+                .begin_with("BEGIN IMMEDIATE")
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
             for (item_json,) in &items {

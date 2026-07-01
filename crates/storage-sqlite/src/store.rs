@@ -9,9 +9,14 @@
 //! WAL mode allows many concurrent readers alongside a single writer. SQLite
 //! offers no `SERIALIZABLE` isolation knob, so to make condition-check-then-
 //! write atomic and free of write-skew the engine serializes all writers
-//! through `write_lock` and opens each write transaction with `BEGIN IMMEDIATE`
-//! (see `data::write_txn`). Reads run concurrently from the pool against WAL
-//! snapshots and take no lock.
+//! through `write_lock` and opens every write transaction with `BEGIN
+//! IMMEDIATE` via `pool.begin_with("BEGIN IMMEDIATE")`, so the condition read
+//! and its write hold SQLite's reserved write lock up front. This is
+//! multi-pool-safe: the catalog/credential store opens a second pool over the
+//! same file, and `BEGIN IMMEDIATE` + `busy_timeout` prevent
+//! `SQLITE_BUSY_SNAPSHOT` (a deferred read-then-write whose snapshot is
+//! invalidated by another pool committing) rather than surfacing it as a 500.
+//! Reads run concurrently from the pool against WAL snapshots and take no lock.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;

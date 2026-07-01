@@ -386,7 +386,7 @@ impl StreamEngine for SqliteEngine {
             let _writer = self.write_lock.lock().await;
             let mut tx = self
                 .pool
-                .begin()
+                .begin_with("BEGIN IMMEDIATE")
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
             sqlx::query("UPDATE seq_counters SET value = value + 1 WHERE name = 'stream'")

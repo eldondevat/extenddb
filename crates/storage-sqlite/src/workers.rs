@@ -400,7 +400,7 @@ async fn process_gsi_batch(engine: &SqliteEngine) -> Result<usize, StorageError>
     let _writer = engine.write_lock.lock().await;
     let mut tx = engine
         .pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
 

@@ -82,7 +82,7 @@ impl SqliteEngine {
         let system_delay = self.gsi_default_delay();
         let mut tx = self
             .pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 

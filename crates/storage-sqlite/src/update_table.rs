@@ -28,7 +28,7 @@ impl SqliteEngine {
         let _writer = self.write_lock.lock().await;
         let mut tx = self
             .pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| StorageError::Internal(e.to_string()))?;
 
@@ -284,7 +284,7 @@ impl SqliteEngine {
                     let result = async {
                         let mut data_tx = self
                             .pool
-                            .begin()
+                            .begin_with("BEGIN IMMEDIATE")
                             .await
                             .map_err(|e| StorageError::Internal(e.to_string()))?;
                         Self::create_index_data_table(
@@ -335,7 +335,7 @@ impl SqliteEngine {
                     di += 1;
                     let mut data_tx = self
                         .pool
-                        .begin()
+                        .begin_with("BEGIN IMMEDIATE")
                         .await
                         .map_err(|e| StorageError::Internal(e.to_string()))?;
                     Self::drop_index_data_table(&mut data_tx, &idx_id).await?;

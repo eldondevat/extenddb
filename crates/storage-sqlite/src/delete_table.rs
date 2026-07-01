@@ -62,7 +62,7 @@ impl SqliteEngine {
             let _writer = self.write_lock.lock().await;
             let mut tx = self
                 .pool
-                .begin()
+                .begin_with("BEGIN IMMEDIATE")
                 .await
                 .map_err(|e| StorageError::Internal(e.to_string()))?;
             sqlx::query("DELETE FROM tags WHERE resource_arn = ?")

@@ -18,10 +18,14 @@ impl SqliteCatalogStore {
     ) -> OpResult<()> {
         let user_arn = format!("arn:aws:iam::{account_id}:user/{user_name}");
 
-        let mut tx = self.pool().begin().await.map_err(|e| {
-            tracing::error!("create_user begin: {e}");
-            OpError::Internal("Database error".to_owned())
-        })?;
+        let mut tx = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| {
+                tracing::error!("create_user begin: {e}");
+                OpError::Internal("Database error".to_owned())
+            })?;
 
         sqlx::query(
             "INSERT INTO iam_users (account_id, user_name, user_arn, password_hash) \
@@ -254,7 +258,7 @@ impl SqliteCatalogStore {
     ) -> OpResult<()> {
         let mut tx = self
             .pool()
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| OpError::Internal(format!("tag_user begin: {e}")))?;
         for (k, v) in tags {
@@ -292,7 +296,7 @@ impl SqliteCatalogStore {
     ) -> OpResult<()> {
         let mut tx = self
             .pool()
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| OpError::Internal(format!("untag_user begin: {e}")))?;
         for k in tag_keys {

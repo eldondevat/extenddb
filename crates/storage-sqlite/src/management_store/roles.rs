@@ -162,7 +162,7 @@ impl SqliteCatalogStore {
     ) -> OpResult<()> {
         let mut tx = self
             .pool()
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| OpError::Internal(format!("tag_role begin: {e}")))?;
         for (k, v) in tags {
@@ -200,7 +200,7 @@ impl SqliteCatalogStore {
     ) -> OpResult<()> {
         let mut tx = self
             .pool()
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| OpError::Internal(format!("untag_role begin: {e}")))?;
         for k in tag_keys {
