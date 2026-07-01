@@ -155,21 +155,36 @@ impl Bootstrapper for SqliteBootstrapper {
 
     async fn bootstrap_default_account(&self) -> OpResult<()> {
         let pool = self.pool().await?;
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts)")
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| OpError::Internal(format!("check accounts: {e}")))?;
-        if exists {
-            return Ok(());
-        }
-        let account_id = helpers::generate_account_id();
-        sqlx::query(
-            "INSERT OR IGNORE INTO accounts (account_id, account_name) VALUES (?, 'default')",
+        // Reuse the existing account when already bootstrapped, otherwise create
+        // the single default account. Either way, record its id as the canonical
+        // default account so callers never infer it from list ordering. The
+        // settings write is idempotent (INSERT OR IGNORE), so it also backfills
+        // the marker for catalogs bootstrapped before it existed.
+        let account_id: String = match sqlx::query_scalar(
+            "SELECT account_id FROM accounts ORDER BY account_id LIMIT 1",
         )
-        .bind(&account_id)
-        .execute(&pool)
+        .fetch_optional(&pool)
         .await
-        .map_err(|e| OpError::Internal(format!("create default account: {e}")))?;
+        .map_err(|e| OpError::Internal(format!("check accounts: {e}")))?
+        {
+            Some(id) => id,
+            None => {
+                let id = helpers::generate_account_id();
+                sqlx::query(
+                    "INSERT OR IGNORE INTO accounts (account_id, account_name) VALUES (?, 'default')",
+                )
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .map_err(|e| OpError::Internal(format!("create default account: {e}")))?;
+                id
+            }
+        };
+        sqlx::query("INSERT OR IGNORE INTO settings (key, value) VALUES ('default_account_id', ?)")
+            .bind(&account_id)
+            .execute(&pool)
+            .await
+            .map_err(|e| OpError::Internal(format!("record default account id: {e}")))?;
         Ok(())
     }
 

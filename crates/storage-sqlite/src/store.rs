@@ -172,21 +172,34 @@ impl SqliteEngine {
                 .map_err(|e| internal(format!("store encryption key: {e}")))?;
         }
 
-        // Default account.
-        let account_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts)")
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| internal(format!("check accounts: {e}")))?;
-        if !account_exists {
-            let account_id = helpers::generate_account_id();
-            sqlx::query(
-                "INSERT OR IGNORE INTO accounts (account_id, account_name) VALUES (?, 'default')",
-            )
+        // Default account + canonical marker. Record the default account id in
+        // settings (idempotent, backfill-safe) so callers resolve it explicitly
+        // rather than inferring it from account-list ordering.
+        let account_id: String = match sqlx::query_scalar(
+            "SELECT account_id FROM accounts ORDER BY account_id LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| internal(format!("check accounts: {e}")))?
+        {
+            Some(id) => id,
+            None => {
+                let id = helpers::generate_account_id();
+                sqlx::query(
+                    "INSERT OR IGNORE INTO accounts (account_id, account_name) VALUES (?, 'default')",
+                )
+                .bind(&id)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| internal(format!("create default account: {e}")))?;
+                id
+            }
+        };
+        sqlx::query("INSERT OR IGNORE INTO settings (key, value) VALUES ('default_account_id', ?)")
             .bind(&account_id)
             .execute(&self.pool)
             .await
-            .map_err(|e| internal(format!("create default account: {e}")))?;
-        }
+            .map_err(|e| internal(format!("record default account id: {e}")))?;
 
         // Admin user.
         let username = admin_user

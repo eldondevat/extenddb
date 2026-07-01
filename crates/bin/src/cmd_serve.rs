@@ -77,8 +77,14 @@ async fn seed_dev_credential(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_SECRET.to_owned());
 
-    // The credential store dispatches on the access-key prefix; keep that
-    // invariant intact rather than special-casing it for dev mode.
+    // The access-key prefix is a credential-type discriminator across the auth
+    // layer: `AKIA*` = long-lived IAM user keys, `ASIA*` = temporary role
+    // session credentials (they carry `is_session`, are subject to
+    // ExpiredTokenException, and are invalidated with their role). The dev
+    // credential is a long-lived key on a *user*, so require the AKIA shape; an
+    // ASIA-shaped key here would be a user credential the rest of the system
+    // treats as a role session credential (e.g. user-delete invalidation
+    // matches `AKIA*`, not `ASIA*`).
     if !access_key_id.starts_with("AKIA") {
         anyhow::bail!(
             "dev credential AWS_ACCESS_KEY_ID must be AKIA-shaped (got '{access_key_id}'); \
@@ -86,16 +92,15 @@ async fn seed_dev_credential(
         );
     }
 
-    // The default account is created during bootstrap (by `init`, or by
-    // bootstrap-on-serve for in-memory deployments).
-    let accounts = catalog_store
-        .list_all_accounts()
+    // Attach the dev user to the deployment's recorded default account (set at
+    // bootstrap) rather than inferring it from account-list ordering.
+    let account_id = catalog_store
+        .default_account_id()
         .await
-        .map_err(|e| anyhow::anyhow!("dev mode: failed to list accounts: {e:?}"))?;
-    let account_id = accounts
-        .first()
-        .map(|(id, _)| id.clone())
-        .ok_or_else(|| anyhow::anyhow!("dev mode: no account found (catalog not bootstrapped)"))?;
+        .map_err(|e| anyhow::anyhow!("dev mode: failed to read default account: {e:?}"))?
+        .ok_or_else(|| {
+            anyhow::anyhow!("dev mode: no default account recorded (catalog not bootstrapped)")
+        })?;
 
     match catalog_store.create_user(&account_id, "dev", None).await {
         Ok(()) | Err(OpError::AlreadyExists(_)) => {}
