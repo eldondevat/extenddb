@@ -235,6 +235,7 @@ impl SqliteEngine {
             table_name: table_name.to_owned(),
             account_id: account_id.to_owned(),
             table_id,
+            base_key_schema: key_schema.clone(),
             key_schema,
             attribute_definitions,
             has_lsi: lsi_count > 0,

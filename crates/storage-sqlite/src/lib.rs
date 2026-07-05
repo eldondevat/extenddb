@@ -32,6 +32,7 @@ pub use bootstrapper::SqliteBootstrapper;
 pub use catalog_store::SqliteCatalogStore;
 pub use config::SqliteStorageConfig;
 pub use credential_store::SqliteCredentialStore;
+use extenddb_auth::CredentialStore;
 
 // Auto-register the SQLite backend at compile time
 inventory::submit! {
@@ -113,7 +114,6 @@ pub use engine::CATALOG_VERSION;
 
 mod engine;
 
-use extenddb_auth::BuiltinAuthProvider;
 use extenddb_storage::hooks::{ServerRuntimeHooks, WorkerContext};
 use extenddb_storage::server_components::{
     BackendError, ServerComponents, ServerComponentsRegistration,
@@ -248,8 +248,10 @@ inventory::submit! {
                 // Create auth provider
                 let enc_key = extenddb_storage::CatalogStore::cached_encryption_key(&*catalog_store)
                     .ok_or(BackendError::MissingEncryptionKey)?;
-                let cred_store = SqliteCredentialStore::new(catalog_pool.clone(), enc_key);
-                let auth_provider = Arc::new(BuiltinAuthProvider::new(cred_store));
+                let cred_store: Arc<dyn CredentialStore> =
+                    Arc::new(SqliteCredentialStore::new(catalog_pool.clone(), enc_key));
+
+
 
                 let runtime_hooks = Box::new(SqliteRuntimeHooks {
                     engine: engine.clone(),
@@ -259,7 +261,7 @@ inventory::submit! {
                 Ok(ServerComponents {
                     engine,
                     catalog_store,
-                    auth_provider,
+                    credential_store: cred_store,
                     runtime_hooks: Some(runtime_hooks),
                 })
             })

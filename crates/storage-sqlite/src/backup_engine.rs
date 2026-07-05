@@ -354,6 +354,7 @@ impl BackupEngine for SqliteEngine {
                 deletion_protection_enabled: None,
                 sse_specification: None,
                 table_class: None,
+                on_demand_throughput: None,
             };
 
             let desc = self.create_table(&account_id, create_input).await?;
@@ -363,6 +364,7 @@ impl BackupEngine for SqliteEngine {
                 table_name: target_table_name.clone(),
                 account_id: account_id.clone(),
                 table_id: new_table_id.clone(),
+                base_key_schema: key_schema.clone(),
                 key_schema,
                 attribute_definitions: attr_defs,
                 has_lsi: false,

@@ -30,6 +30,7 @@ pub(crate) struct TableRow {
     pub table_id: String,
     pub deletion_protection_enabled: bool,
     pub stream_label: Option<String>,
+    pub on_demand_throughput: Option<serde_json::Value>,
 }
 
 /// Row type for index metadata queries (SQLite version with TEXT JSON).
@@ -138,7 +139,7 @@ impl SqliteEngine {
               provisioned_throughput, stream_specification, table_status, \
               creation_date_time, \
               table_size_bytes, item_count, table_arn, table_id, \
-              deletion_protection_enabled, stream_label \
+              deletion_protection_enabled, stream_label, on_demand_throughput \
              FROM tables WHERE account_id = ? AND table_name = ?",
         )
         .bind(account_id)
@@ -317,6 +318,10 @@ impl SqliteEngine {
             deletion_protection_enabled: row.deletion_protection_enabled,
             sse_description: None,
             table_class_summary: None,
+            on_demand_throughput: row
+                .on_demand_throughput
+                .and_then(|v| serde_json::from_value(v).ok()),
+ 
         })
     }
 }

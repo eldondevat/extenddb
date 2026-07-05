@@ -106,6 +106,16 @@ impl Bootstrapper for SqliteBootstrapper {
         Ok(())
     }
 
+    fn generate_backend_config_section(&self) -> String {
+        format!(
+            r#"[storage.postgres]
+connection_string = "{}"
+# pool_size = 20                 # Max connections for data operations (default 20, min 10)
+# catalog_pool_size =            # Max connections for management/catalog ops (defaults to pool_size, min 10)"#,
+            self.catalog_connection_url()
+        )
+    }
+
     async fn bootstrap_encryption_key(&self) -> OpResult<()> {
         use aes_gcm::KeyInit;
         use base64::Engine;
