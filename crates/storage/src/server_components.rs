@@ -112,10 +112,12 @@ pub async fn create_server_components(
     config: &dyn StorageConfig,
     region: &str,
 ) -> Result<ServerComponents, BackendError> {
-    for reg in inventory::iter::<ServerComponentsRegistration> {
-        if reg.backend == backend {
-            return (reg.factory)(config, region).await;
-        }
-    }
-    Err(BackendError::UnknownBackend(backend.to_string()))
+    let mut backend_list : String = "available backkends:".to_owned();
+     for reg in inventory::iter::<ServerComponentsRegistration> {
+        backend_list.push_str(reg.backend);
+         if reg.backend == backend {
+             return (reg.factory)(config, region).await;
+         }
+     }
+    Err(BackendError::UnknownBackend(backend_list))
 }

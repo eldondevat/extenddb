@@ -15,6 +15,7 @@ path = "src/main.rs"
 default = ["postgres"]
 postgres = ["extenddb-storage-postgres"]
 sqlite = ["extenddb-storage-sqlite"]
+turso = ["extenddb-storage-turso"]
 # Build the SQLite backend in its zero-config, ephemeral in-memory mode.
 sqlite-memory = ["sqlite", "extenddb-storage-sqlite/memory"]
 # Developer mode: plain HTTP on loopback, open authorization (SigV4 still
@@ -31,6 +32,7 @@ extenddb-engine = { workspace = true }
 extenddb-storage = { workspace = true }
 extenddb-storage-postgres = { workspace = true, optional = true }
 extenddb-storage-sqlite = { workspace = true, optional = true }
+extenddb-storage-turso = { workspace = true, optional = true }
 extenddb-server = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }

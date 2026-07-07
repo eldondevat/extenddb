@@ -169,7 +169,7 @@ pub async fn create_bootstrapper(
     tracing::error!(
         "Unknown backend: {}. Available: {}",
         backend,
-        available.join(", ")
+        available.clone().into_iter().map(|r| r.to_owned() + "blah").collect::<Vec<_>>().join(", ")
     );
 
     Err(StorageError::Internal(format!(
